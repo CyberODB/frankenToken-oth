@@ -15,4 +15,7 @@ set "TVM_FFI_CACHE_DIR=%REPO%\.tvm-ffi-cache"
 set "PATH=%ROCM%\bin;%REPO%\.venv\Scripts;%PATH%"
 set "CC=%ROCM%\lib\llvm\bin\clang-cl.exe"
 set "FREETOKEN_FT_BIN=%REPO%\bin\ft.cmd"
-start "" "C:\Users\CyberODB\AppData\Local\FreeToken Desktop\freetoken-desktop.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File "E:\freetoken-rocm\guard-daemon.ps1" -Build "ROCm" || exit /b 1
+rem freetoken-desktop-rocm.exe is a patched copy (red tray icon, "FreeToken ROCm" label) made by
+rem E:\freetoken-rocm\patch_tray.py. It gets no app updates: re-run the patch after updating FreeToken Desktop.
+start "" "C:\Users\CyberODB\AppData\Local\FreeToken Desktop\freetoken-desktop-rocm.exe"

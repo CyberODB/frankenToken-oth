@@ -29,6 +29,17 @@ inline constexpr auto cudaFuncAttributeMaxDynamicSharedMemorySize =
 
 inline auto cudaGetLastError() -> ::cudaError_t { return ::hipGetLastError(); }
 
+// ---- host-callback / sync APIs used by cpu_moe_ext.cpp ----
+#ifndef CUDART_CB
+#define CUDART_CB  // HIP host callbacks are plain void(*)(void*)
+#endif
+inline auto cudaStreamSynchronize(::cudaStream_t s) -> ::cudaError_t {
+  return ::hipStreamSynchronize(s);
+}
+inline auto cudaLaunchHostFunc(::cudaStream_t s, void (*fn)(void *), void *ud) -> ::cudaError_t {
+  return ::hipLaunchHostFunc(s, fn, ud);
+}
+
 // ---- device/host-pointer APIs used by fast_index_copy.cuh ----
 inline constexpr auto cudaDevAttrUnifiedAddressing =
     ::hipDeviceAttributeUnifiedAddressing;

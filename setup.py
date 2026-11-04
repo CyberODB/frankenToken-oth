@@ -133,7 +133,7 @@ def _cpu_moe_extensions(
 
 IS_ROCM = _is_rocm()
 if IS_WINDOWS:
-    extra_compile = ["/O2", "/std:c++17"]
+    extra_compile = ["/O2", "/std:c++20"]
     thread_compile_args: list[str] = []
 else:
     extra_compile = ["-O3", "-std:c++17"]
