@@ -65,8 +65,14 @@ def aux_stream(index: int = 0) -> torch.cuda.Stream:
 
 def if_runs_in_parallel(stream: torch.cuda.Stream | None) -> bool:
     """Whether ``maybe_run_parallel`` with ``stream`` runs its two functions in parallel here: only with a stream and while a CUDA graph is captured."""
+    import os
+
     import torch
 
+    # FT_NO_AUX_STREAM=1 (Windows ROCm fork, 2026-12-05): run both branches in order on the main stream, to A/B
+    # upstream #998 on HIP graphs (stream memops are broken in Windows HIP graphs; this path uses events only).
+    if os.environ.get("FT_NO_AUX_STREAM") == "1":
+        return False
     return stream is not None and torch.cuda.is_current_stream_capturing()
 
 

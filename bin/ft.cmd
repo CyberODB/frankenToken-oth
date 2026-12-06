@@ -3,8 +3,11 @@ rem ROCm shim for FreeToken Desktop: sets MSVC + ROCm env, then runs the ROCm-fo
 rem For "serve" it adds --cuda-graph-max-bs %FT_GRAPH_MAX_BS% before the caller's args (default auto = no flag).
 setlocal
 set "REPO=E:\freetoken-rocm"
-set "SRC=E:\freetoken-024"
+rem 2026-12-05: SRC = the tree this script sits in (was hardcoded E:\freetoken-024), so a worktree runs its own code.
+for %%I in ("%~dp0..") do set "SRC=%%~fI"
 set "PYTHONPATH=%SRC%\python"
+rem FT_EXTRA_PYTHONPATH (2026-12-05): side-installed libraries tried ahead of the venv, e.g. a newer triton-windows.
+if defined FT_EXTRA_PYTHONPATH set "PYTHONPATH=%FT_EXTRA_PYTHONPATH%;%SRC%\python"
 set "FREETOKEN_ROCM_ARCH=gfx1201"
 set "CPATH=%REPO%\.venv\Lib\site-packages\_rocm_sdk_devel\include"
 set "ROCM=%REPO%\.venv\Lib\site-packages\_rocm_sdk_core"
