@@ -20,8 +20,11 @@ Rules:
   * Every sample (VRAM, RAM, commit) is written to the journal and fsynced, so the last line before a
     freeze survives a hard reset.
   * A watcher session with no "end" line after a reboot is looked at: if Windows logged
-    Kernel-Power event 41 (unclean shutdown) after the last sample, that test is a suspected
-    killer and --check refuses it until --force or --clear. A clean restart is not blamed.
+    Kernel-Power event 41 (unclean shutdown) after the last sample, that test gets a crash on its
+    record. Two strikes (2026-12-05, user): after ONE crash it may run again (a warning is printed);
+    with FT_GUARD_STRIKES (2) crashes inside FT_GUARD_STRIKE_HOURS (24) --check refuses it until
+    --force or --clear, so someone looks before a third load. FT_GUARD_STRIKES=1 = the old
+    refuse-after-one rule. A clean restart is not blamed.
 Every kill also prints a plain-language "WHY / WHAT TO TRY" line, journals it as `tip`, and writes last-stop.txt in $FT_GUARD_DIR.
 Journal and killer list: $FT_GUARD_DIR (default %LOCALAPPDATA%\\freetoken-gpu-guard).
 Profiles (--profile or env FT_GUARD_PROFILE, default "debug"; explicit flags/env below still override a profile):
@@ -92,6 +95,39 @@ def save_killers(k):
     json.dump(k, open(KILLERS, "w"), indent=1)
 
 
+STRIKES = int(os.environ.get("FT_GUARD_STRIKES", 2))
+STRIKE_HOURS = float(os.environ.get("FT_GUARD_STRIKE_HOURS", 24))
+
+
+def recent_crashes(entry):
+    """Unclean shutdowns on this entry's record inside the strike window (older entries hold one, no list)."""
+    import datetime
+    times = entry.get("crashes") or [entry.get("unclean_shutdown_logged")]
+    cutoff = datetime.datetime.now() - datetime.timedelta(hours=STRIKE_HOURS)
+    out = []
+    for t in times:
+        try:
+            if datetime.datetime.fromisoformat(str(t)) >= cutoff:
+                out.append(t)
+        except ValueError:
+            out.append(t)  # unreadable time: count it, to stay on the safe side
+    return out
+
+
+def blocked(name, quiet=False):
+    """True if NAME has STRIKES crashes inside the window. One crash only warns."""
+    e = killers().get(name)
+    if not e:
+        return False
+    n = len(recent_crashes(e))
+    if n >= STRIKES:
+        return True
+    if n and not quiet:
+        print(f"[gpu-guard] '{name}' crashed the PC {n}x in the last {STRIKE_HOURS:g} h ({e.get('crashes') or e.get('unclean_shutdown_logged')}). "
+              f"Trying again; crash {STRIKES} within {STRIKE_HOURS:g} h blocks it.", flush=True)
+    return False
+
+
 def pid_alive(pid):
     out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True,
                          text=True, creationflags=NOWIN).stdout
@@ -120,9 +156,12 @@ def resolve_unclean():
              f"-MaxEvents 1 -ErrorAction SilentlyContinue | % {{ $_.TimeCreated.ToString('s') }}")
     if hit:
         k = killers()
+        old = k.get(cur["name"]) or {}
+        crashes = old.get("crashes") or ([old["unclean_shutdown_logged"]] if old.get("unclean_shutdown_logged") else [])
+        crashes = crashes + [hit] if hit not in crashes else crashes  # same Kernel-Power time = same crash, count once
         k[cur["name"]] = {"started": cur["t"], "last_sample": since,
                           "last_vram_used_gib": last and last["used_gib"],
-                          "unclean_shutdown_logged": hit}
+                          "unclean_shutdown_logged": hit, "crashes": crashes}
         save_killers(k)
         jwrite(ev="end", name=cur["name"], how="UNCLEAN: PC died (Kernel-Power 41 at " + hit + ")")
         print(f"[gpu-guard] '{cur['name']}' was running when the PC died ({hit}). Last VRAM used "
@@ -429,9 +468,9 @@ def main():
         print(json.dumps(killers(), indent=1)); return
     if a.check:
         k = killers()
-        if a.name in k and not a.force:
-            print(f"[gpu-guard] '{a.name}' is a suspected PC-killer: {k[a.name]}\n"
-                  f"[gpu-guard] Not launching. Override: gpu-guard.py --clear {a.name}")
+        if blocked(a.name) and not a.force:
+            print(f"[gpu-guard] '{a.name}' crashed the PC {STRIKES}x within {STRIKE_HOURS:g} h, a suspected PC-killer: {k[a.name]}\n"
+                  f"[gpu-guard] Not launching. Look at why first; override: gpu-guard.py --clear {a.name}")
             sys.exit(3)
         return
     if a.watch:
@@ -440,8 +479,8 @@ def main():
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     if not cmd:
         ap.error("give --check, --watch, --report, --clear or a command after --")
-    if a.name in killers() and not a.force:
-        print(f"[gpu-guard] '{a.name}' is a suspected killer. Skipped (--force to run)."); sys.exit(3)
+    if blocked(a.name) and not a.force:
+        print(f"[gpu-guard] '{a.name}' crashed the PC {STRIKES}x within {STRIKE_HOURS:g} h. Skipped (--force to run)."); sys.exit(3)
     stale = lambda: [p["ProcessId"] for p in proc_list(a.stale) if "python" in p["CommandLine"].lower().split(" ")[0]] if a.stale else []
     old = stale()
     if old:  # an orphaned server from an earlier run would double the load (the 2026-11-07 07:21 crash)

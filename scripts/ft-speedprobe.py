@@ -15,6 +15,11 @@ Tests (streamed, temp 0, thinking off):
           drop is the radix-cache hit. Add --enable-cache-report to the server args to also get cached_tokens.
   aNk     append reuse (2026-12-05): like rNk, but the second request is the first one plus its answer plus a new
           question, as a chat grows turn by turn.
+  fNk     per-turn floor (2026-12-05, doc 32 #20): an N-thousand-token prefix once, then the same prefix plus a fresh
+          block of 16 / 128 / 512 / 2048 tokens each time, so only the prefix is cached; tests.fNk+16 etc. give the TTFT
+          of each size (new tokens = prompt_tokens - cached_tokens).
+  Every test with >= 128 tokens out also gets decode_first64_tps / decode_rest_tps (2026-12-05): a slow first 64 is
+  the decode slot cache refilling after the prefill took its staging slots (offload_cache._invalidate_prefill_buffer).
   cN      (c2, c3, c4, ...) N concurrent requests at once, N different essay prompts, 512 tokens each; decode_tps is the
           TOTAL throughput (all generated tokens / wall time from first token to last token), per_req_tps the single streams
 Each test also keeps the [graph-stamps] lines it produced, when FREETOKEN_GRAPH_STAMPS is set.
@@ -158,7 +163,7 @@ def chat(port, prompt, max_tokens, timeout=900):
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
-    t0 = time.perf_counter(); t_first = t_last = None; chunks = 0; usage = None; text = []
+    t0 = time.perf_counter(); t_first = t_last = None; chunks = 0; usage = None; text = []; times = []
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
@@ -175,7 +180,7 @@ def chat(port, prompt, max_tokens, timeout=900):
                 if delta.get("content") or delta.get("reasoning_content"):
                     text.append(delta.get("content") or "")
                     now = time.perf_counter()
-                    t_first = t_first or now; t_last = now; chunks += 1
+                    t_first = t_first or now; t_last = now; chunks += 1; times.append(now)
     t_end = time.perf_counter()
     gen = (usage or {}).get("completion_tokens") or chunks
     ptok = (usage or {}).get("prompt_tokens")
@@ -185,7 +190,10 @@ def chat(port, prompt, max_tokens, timeout=900):
     return {"prompt_tokens": ptok, "cached_tokens": cached, "gen_tokens": gen, "ttft_s": round(ttft, 3),
             "prefill_tps": round(ptok / ttft, 1) if ptok and ttft > 0 else None,
             "decode_tps": round(dec, 2) if dec else None, "total_s": round(t_end - t0, 2), "text": "".join(text),
-            "t_first": t_first, "t_last": t_last, "t_end": t_end}  # absolute perf_counter times (cN wall-clock window)
+            "t_first": t_first, "t_last": t_last, "t_end": t_end,  # absolute perf_counter times (cN wall-clock window)
+            "chunks": chunks,  # windows below assume one token per chunk: check chunks == gen_tokens
+            "decode_first64_tps": round(63 / (times[63] - times[0]), 2) if len(times) >= 128 and times[63] > times[0] else None,
+            "decode_rest_tps": round((len(times) - 64) / (times[-1] - times[63]), 2) if len(times) >= 128 and times[-1] > times[63] else None}
 
 
 ESSAY_TOPICS = ["the printing press", "the steam engine", "the telephone", "the mechanical clock", "the compass",
@@ -370,6 +378,10 @@ def main():
             if m:  # 2026-12-05: append reuse, turn 2 = turn 1 + its answer + a new question (how Hermes grows a chat)
                 n = int(m[1]) * (1000 if m[2] else 1)
                 plan[t] = [(("reuse", n, REUSE_Q[0]), 64, "cold"), (("append", n, REUSE_Q[1]), 64, "run")]
+            m = re.fullmatch(r"f(\d+)(k?)", t)
+            if m:  # 2026-12-05: per-turn floor, cached prefix + a fresh block of k new tokens (doc 32 #20). Undo: *.bak-20261205-floor
+                n = int(m[1]) * (1000 if m[2] else 1)
+                plan[t] = [(("reuse", n, REUSE_Q[0]), 32, "cold")] + [(("floor", n, k), 32, f"+{k}") for k in (16, 128, 512, 2048)]
         reuse_prefix, cold_turn = {}, {}
         conc = {t: int(m[1]) for t in tests if (m := re.fullmatch(r"c(\d+)", t)) and int(m[1]) >= 2}
         if bad := [t for t in tests if t not in plan and t not in conc]:
@@ -399,6 +411,9 @@ def main():
                     u1, a1 = cold_turn[t]
                     prompt = [{"role": "user", "content": u1}, {"role": "assistant", "content": a1},
                               {"role": "user", "content": prompt[2].strip()}]
+                elif isinstance(prompt, tuple) and prompt[0] == "floor":
+                    block = make_prompt(prompt[2], random.randrange(1 << 30)).rsplit("\n\n", 1)[0]
+                    prompt = reuse_prefix[t] + "\n\n" + block + REUSE_Q[1]
                 elif isinstance(prompt, tuple):
                     prompt, codes = fit_needles(a.port, prompt[1])
                 print(f"  [{i}/{len(tests)}] {t} {kind} ...", end="", flush=True)
@@ -413,6 +428,10 @@ def main():
                 if r.get("cached_tokens") is not None:
                     print(f" cached {r['cached_tokens']};", end="")
                 print(f" prompt {r['prompt_tokens']} ttft {r['ttft_s']}s prefill {r['prefill_tps']} tok/s, decode {r['decode_tps']} tok/s ({r['gen_tokens']} tok)")
+                if r.get("decode_first64_tps"):
+                    print(f"      first 64 {r['decode_first64_tps']} tok/s, rest {r['decode_rest_tps']} tok/s, chunks {r['chunks']}/{r['gen_tokens']}")
+                if kind.startswith("+"):
+                    res["tests"][t + kind] = r
                 if kind == "warm" and t == "decode":
                     res["tests"]["decode_warm"] = r  # first request: first replay of each graph (doc 27 B)
                 if kind == "cold":

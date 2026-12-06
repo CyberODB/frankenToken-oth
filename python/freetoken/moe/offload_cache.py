@@ -320,6 +320,13 @@ class OffloadMoeCache:
         self.prefill_freq = torch.zeros_like(self.decode_freq)
         self.prefill_distinct = torch.zeros((self.num_layers, 2), dtype=torch.int64, device=self.device)  # [sum distinct, calls]
         self.prefill_tokens = 0
+        # FT_EXPERT_TRACE=<path> (2026-12-05, doc 32 #24, measurement only): binary decode routing trace for an offline
+        # cache-policy simulator (scratch ft-cachesim.py). Per ensure call: [layer, n, n raw expert ids, misses, fetched];
+        # per prefill staging take: [0xFF, buffer, layer]. Header (pools, staging slots, fetch caps) in <path>.json.
+        # Syncs every call and needs --cuda-graph-max-bs 0. Undo: unset the env (or *.bak-20261205-trace).
+        self.expert_trace_path = os.environ.get("FT_EXPERT_TRACE", "").strip()
+        self._expert_trace = bytearray()
+        self._expert_trace_head = False
         # (per-layer sources, cache) per bank, in schema order. Every piece of cache
         # machinery that moves bank bytes (copy_missing, the prefill double buffers,
         # the pool and staging views) iterates this list, so the slot cache is bank-count agnostic.
@@ -866,6 +873,10 @@ class OffloadMoeCache:
 
     def _invalidate_prefill_buffer(self, buffer_id: int, layer_id: int) -> None:
         """Take buffer ``buffer_id``'s slots for staging ``layer_id``."""
+        if self.expert_trace_path:
+            self._expert_trace += bytes([0xFF, buffer_id, layer_id])
+            if layer_id == 0:  # a prefill starts: flush so a killed server loses at most one decode stretch
+                self._trace_flush()
         slots = self._inval[buffer_id]
         old_ids = self.id_of_slot[slots]
         self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
@@ -1125,7 +1136,10 @@ class OffloadMoeCache:
             self.decode_freq[layer_id].scatter_add_(0, ids, torch.ones_like(ids))
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
+        raw = expert_ids.reshape(-1).to(torch.uint8).cpu() if self.expert_trace_path else None
         ensure_experts(self, layer_id, expert_ids)
+        if raw is not None:
+            self._trace_call(layer_id, raw)
 
     def ensure_experts_hybrid(
         self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
@@ -1153,7 +1167,44 @@ class OffloadMoeCache:
             # a locked layer fetches through the staging, so at most its rows per step
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
         self._pending_fetch_cap = cap
-        return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
+        raw = expert_ids.reshape(-1).to(torch.uint8).cpu() if self.expert_trace_path else None
+        routes = ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
+        if raw is not None:
+            self._trace_call(layer_id, raw)
+        return routes
+
+    def _trace_call(self, layer_id: int, raw: torch.Tensor) -> None:
+        """FT_EXPERT_TRACE: one record per ensure call (measurement only; syncs)."""
+        miss, fetch = int(self.num_missing_full.item()), int(self.num_indices.item())
+        ids = raw.tolist()
+        self._expert_trace += bytes([layer_id, len(ids), *ids, min(miss, 255), min(fetch, 255)])
+        if len(self._expert_trace) >= 1 << 16:
+            self._trace_flush()
+
+    def _trace_flush(self) -> None:
+        import json
+        try:
+            if not self._expert_trace_head:
+                inval = [list(range(s.start, s.stop)) if isinstance(s, slice) else s.tolist() for s in self._inval]
+                lf = self.locked_fetch
+                head = {
+                    "num_layers": self.num_layers, "num_experts": self.num_experts, "cache_size": self.cache_size,
+                    "pool_sizes": list(self.pool_sizes), "pool_of_layer": list(self.pool_of_layer),
+                    "pool_bases": [int(b) for b in self.pool_bases], "pool_stable_from": [int(s) for s in self._pool_stable_from],
+                    "inval": inval, "hybrid_max_fetch": self.hybrid_max_fetch,
+                    "hybrid_fetch_fraction": list(self.hybrid_fetch_fraction) if self.hybrid_fetch_fraction is not None else None,
+                    "cpu_layer_ids": sorted(self.cpu_layer_ids), "locked_hybrid": sorted(self.locked_hybrid),
+                    "locked_plan": {str(k): list(v) for k, v in lf.plan.items()} if lf is not None else None,
+                    "locked_max_fetch": lf.max_fetch if lf is not None else None,
+                }
+                with open(self.expert_trace_path + ".json", "w", encoding="utf-8") as f:
+                    json.dump(head, f)
+                self._expert_trace_head = True
+            with open(self.expert_trace_path, "ab") as f:
+                f.write(self._expert_trace)
+            self._expert_trace = bytearray()
+        except Exception as e:  # never break serving for a measurement
+            logger.warning_rank0(f"FT_EXPERT_TRACE write failed: {e}")
 
     def count_prefill_routes(self, layer_id: int, expert_ids: torch.Tensor) -> None:
         """FT_EXPERT_FREQ: prefill routing histogram plus distinct experts per prefill call (measurement only)."""
