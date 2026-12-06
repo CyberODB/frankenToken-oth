@@ -51,6 +51,29 @@ _CPU_PINNED = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 # Block-score transient budget (vLLM's number): the fp32 [rows, n_blocks] logits tile is
 # 256 KB per row at a 1M-token context, so a long prefill must be scored in row chunks.
 _LOGITS_WORKSPACE_BYTES = 128 << 20
+# Octave split-KV partials (vLLM 904c9d6 amd_qsa.py, WMMA geometry): query rows x splits held at once, and
+# the split cap (vLLM's tq_max_kv_splits_for_cuda_graph default). Prefill rows go through in chunks so the
+# fp32 output tile stays bounded.
+_OCTAVE_PARTIAL_ROWS = 512
+_OCTAVE_MAX_SPLITS = 32
+_OCTAVE_ROW_CHUNK = 2048
+
+
+def _octave_splits(rows: int) -> int:
+    """vLLM's _rdna4_sparse_splits: trade split parallelism for fewer merges as the query grid grows."""
+    if rows <= 2:
+        limit = 64
+    elif rows <= 8:
+        limit = 32
+    elif rows <= 16:
+        limit = 8
+    elif rows <= 32:
+        limit = 4
+    elif rows <= 256:
+        limit = 2
+    else:
+        limit = 1
+    return max(1, min(limit, _OCTAVE_MAX_SPLITS))
 
 
 TORCH_TOPK_ENV = "FREETOKEN_QSA_TORCH_TOPK"
@@ -144,6 +167,16 @@ class QSASparseAttnBackend(BaseAttnBackend):
             ).to(self.device)
 
         self._block_topk_kernel = _resolve_block_topk()
+        from freetoken.kvcache.format import OCTAVE
+
+        self._octave = self.kvcache.kv_format is OCTAVE
+        self._octave_partials: torch.Tensor | None = None
+        self._octave_heads = config.num_qo_heads
+        if self._octave:
+            # one shared buffer for every layer's split partials (layers run in turn), as vLLM does
+            self._octave_partials = torch.empty(
+                _OCTAVE_PARTIAL_ROWS * self._octave_heads * (self.head_dim + 2), dtype=torch.float32, device=self.device
+            )
         # decode staging (static buffers under CUDA graphs; eager decode snapshots per step)
         self._graph: dict[str, torch.Tensor] = {}
         self.capture_bs: List[int] = []
@@ -309,6 +342,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
 
         md = batch.attn_metadata
+        if self._octave:
+            return self._octave_attend(q, k, v, indices, layer_id, batch)
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         return qsa_sparse_paged_attention(
             q,
@@ -322,6 +357,58 @@ class QSASparseAttnBackend(BaseAttnBackend):
             k_scale=self.kvcache.k_scale(layer_id),
             v_scale=self.kvcache.v_scale(layer_id),
         )
+
+    def _octave_attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        layer_id: int,
+        batch: Batch,
+    ) -> torch.Tensor:
+        """Octave: store 3-bit K/V plus the exact tables, then sparse attention over the selected tokens,
+        exact for each row's last 64 positions and the sequence's first 4 (vLLM's ROCm QSA path)."""
+        from freetoken.kernel import octave
+
+        md = batch.attn_metadata
+        positions = md.positions.to(torch.int32)  # bound by qsa_select's first layer this forward
+        self.kvcache.store_kv(k, v, batch.out_loc, layer_id, positions=positions)
+        cache = self.kvcache.octave_cache(layer_id)
+        wtab, wtags, _, stab, stags, _ = self.kvcache.octave_tables(layer_id)
+        signs = octave.sign_words(self.device)
+        fmt = octave.FORMAT_CODES["octave_k3v3_compact"]
+        rows, heads, dim = q.shape
+        out = torch.empty_like(q)
+        for start in range(0, rows, _OCTAVE_ROW_CHUNK):
+            end = min(start + _OCTAVE_ROW_CHUNK, rows)
+            n = end - start
+            splits = _octave_splits(n)
+            partials = None
+            if splits > 1:
+                assert self._octave_partials is not None
+                partials = self._octave_partials[: n * heads * splits * (dim + 2)].view(n, heads, splits, dim + 2)
+            fp32 = self._scratch("octave_out", n, heads, dim, dtype=torch.float32)
+            octave.decode_sparse(
+                fp32,
+                q[start:end],
+                cache,
+                md.block_table,
+                md.token_to_req[start:end],
+                indices[start:end],
+                partials,
+                signs,
+                self.head_dim**-0.5,
+                splits,
+                fmt,
+                positions=positions[start:end],
+                wtab=wtab,
+                wtags=wtags,
+                stab=stab,
+                stags=stags,
+            )
+            out[start:end].copy_(fp32)
+        return out
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Per-token slab row and ring row for this forward; the other QSA layers reuse it
@@ -532,6 +619,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             "first_pos": empty(rows, dtype=torch.int32),
             "q_index": empty(rows, self.index_heads, self.index_head_dim, dtype=self.index_dtype),
         }
+        if self._octave:
+            self._graph["octave_out"] = empty(min(rows, _OCTAVE_ROW_CHUNK), self._octave_heads, self.head_dim, dtype=torch.float32)
         if topk_scratch:
             self._graph["topk_scratch"] = empty(chunk, topk_scratch, dtype=torch.int32)
 

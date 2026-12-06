@@ -18,6 +18,7 @@ class KVFormat:
     scale_store_dtype: torch.dtype | None = None  # dtype of the scale tensor
     scale_group: int = ROW  # channels per scale
     elem_bits: int | None = None  # bits per element when it is not elem_dtype's size (packed sub-byte elements)
+    pair_bytes: int | None = None  # one slot holds a token-head's K and V together (Octave); bytes of that slot
 
     def __post_init__(self) -> None:
         if (self.elem_dtype is None) != (self.elem_store_dtype is None):
@@ -36,6 +37,8 @@ class KVFormat:
 
     def elem_dim(self, head_dim: int) -> int:
         """Elements of the element tensor per row."""
+        if self.pair_bytes is not None:
+            return self.pair_bytes
         if self.elem_dtype is None:
             return head_dim
         row_bits = head_dim * (self.elem_bits or 8 * self.elem_dtype.itemsize)
@@ -55,6 +58,8 @@ class KVFormat:
 
     def row_bytes(self, head_dim: int, compute_dtype: torch.dtype, segments: int = 1) -> int:
         """Bytes of one K or V row split into ``segments`` separately scaled parts, its scales included."""
+        if self.pair_bytes is not None:
+            return self.pair_bytes // 2  # K and V share one slot; half of it per row keeps 2 x row_bytes exact
         elem_bytes = self.elem_dim(head_dim) * self.elem_tensor_dtype(compute_dtype).itemsize
         if self.scale_dtype is None:
             return elem_bytes
@@ -92,13 +97,17 @@ FP4_E4M3_B16 = KVFormat(
 FP8_DS_MLA = KVFormat("fp8_ds_mla", elem_dtype=None, elem_store_dtype=None)
 NVFP4_DS_MLA = KVFormat("nvfp4_ds_mla", elem_dtype=None, elem_store_dtype=None)
 
+# vLLM's octave_k3v3_compact (RDNA4 only): 3-bit K and V codes with fp16 scales after a sign + Walsh-Hadamard
+# rotation, 196 bytes per token-head for K and V together; encoded by kernel/octave.py, read by the QSA pool only
+OCTAVE = KVFormat("octave", elem_dtype=torch.uint8, elem_store_dtype=torch.uint8, pair_bytes=196)
+
 KV_FORMATS: dict[str, KVFormat] = {
-    fmt.name: fmt for fmt in (NONE, FP8_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, FP4_E4M3_B16, FP8_DS_MLA, NVFP4_DS_MLA)
+    fmt.name: fmt for fmt in (NONE, FP8_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, FP4_E4M3_B16, FP8_DS_MLA, NVFP4_DS_MLA, OCTAVE)
 }
 # what a pool with per-row scale tensors and a reader built on kv_rows.py can declare
 ROW_SCALE_FORMATS = frozenset({NONE.name, FP8_PER_TOKEN_HEAD.name, INT8_PER_TOKEN_HEAD.name})
 # the QSA pool and attend kernel also read the per-16-channel fp4 format
-QSA_KV_FORMATS = ROW_SCALE_FORMATS | {FP4_E4M3_B16.name}
+QSA_KV_FORMATS = ROW_SCALE_FORMATS | {FP4_E4M3_B16.name, OCTAVE.name}
 
 
 def resolve_kv_format(kv_cache_dtype: str) -> KVFormat:

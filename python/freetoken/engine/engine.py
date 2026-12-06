@@ -38,7 +38,7 @@ from .sample import BatchSamplingArgs, Sampler
 from freetoken.kernel import graph_stamps
 from .spec_protocol import SpecRuntime
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
-from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
+from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, OCTAVE, KVFormat
 from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.kvcache.base import CacheRebuildRejected
 from freetoken.kvcache.cache_status import _supports_swa_ratio
@@ -295,6 +295,12 @@ def _validate_kv_format(config, model_config) -> None:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
     if config.tp_info.size != 1:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
+    if kv_format is OCTAVE:
+        arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "")
+        if not arch.startswith(("gfx1200", "gfx1201")):
+            raise ValueError(f"--kv-cache-dtype octave runs on RDNA4 (gfx1200/gfx1201) only, got {arch or 'no HIP device'}")
+        if getattr(config, "decode_rows_per_req", 1) != 1:
+            raise ValueError("--kv-cache-dtype octave does not serve speculative decoding yet")
 
 
 def _validate_attention_backend_choice(config, override, required: frozenset[AttnType]) -> None:
