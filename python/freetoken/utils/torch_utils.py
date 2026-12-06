@@ -69,9 +69,12 @@ def if_runs_in_parallel(stream: torch.cuda.Stream | None) -> bool:
 
     import torch
 
-    # FT_NO_AUX_STREAM=1 (Windows ROCm fork, 2026-12-05): run both branches in order on the main stream, to A/B
-    # upstream #998 on HIP graphs (stream memops are broken in Windows HIP graphs; this path uses events only).
+    # Windows ROCm fork, 2026-12-05: upstream #998's aux stream is OFF by default on HIP. With it on, graph capture dies in
+    # hipBLASLt ("operation not permitted when stream is capturing") on gfx1201 / ROCm 10.1 nightly (Qwen4 IQ2_M bench,
+    # speedprobe q4-up.log). FT_AUX_STREAM=1 turns it back on to retest; FT_NO_AUX_STREAM=1 forces it off anywhere.
     if os.environ.get("FT_NO_AUX_STREAM") == "1":
+        return False
+    if torch.version.hip and os.environ.get("FT_AUX_STREAM") != "1":
         return False
     return stream is not None and torch.cuda.is_current_stream_capturing()
 
