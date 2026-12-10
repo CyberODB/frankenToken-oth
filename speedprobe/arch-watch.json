@@ -1,5 +1,5 @@
 {
- "when": "2026-11-14",
+ "when": "2026-11-17",
  "upstream_archs": [
   "afmoe",
   "apertus",
@@ -75,6 +75,7 @@
   "hunyuan_vl",
   "hy_v3",
   "hy_v4",
+  "inkling2",
   "internlm2",
   "jais",
   "jais2",
@@ -172,7 +173,8 @@
   "vllm-decision2",
   "wavtokenizer-dec",
   "xing4_0",
-  "xverse"
+  "xverse",
+  "zonos3"
  ],
  "upstream_types": [
   0,

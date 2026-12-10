@@ -899,6 +899,18 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--moe-layer-profile",
+        type=str,
+        default=ServerArgs.moe_layer_profile,
+        help=(
+            "Per-model layer profile from speedprobe/layercalib.py. With --moe-cpu-layers auto under a pin budget "
+            "(FREETOKEN_PIN_BUDGET_GB), the pinned GPU-path layers are taken in the profile's pin_order (measured "
+            "misses per decode step, most first) until their bytes fill the budget; the rest lock. A profile whose "
+            "layer count does not match falls back to the head+tail pick with a warning."
+        ),
+    )
+
+    parser.add_argument(
         "--moe-cpu-layers",
         type=str,
         default=ServerArgs.moe_cpu_layers,
@@ -941,6 +953,16 @@ def parse_args(
             "pinned staging that CPU threads fill; the rest are computed on the CPU. -1 (default) = auto: per layer from "
             "the `ft bench bw` row of its kind, p / (2p + c) of the overlapped PCIe and CPU MoE rates (at most 1 expert "
             "per step without a row). 0 = locked layers decode on the CPU only."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-bench-profile",
+        type=str,
+        default=ServerArgs.moe_bench_profile,
+        help=(
+            "The `ft bench bw` profile file to read for the auto fetch and pin splits, instead of the newest one in "
+            "the cache (same as FREETOKEN_BENCHBW_PATH). Lets a model card keep its fetch behavior after a re-bench."
         ),
     )
 

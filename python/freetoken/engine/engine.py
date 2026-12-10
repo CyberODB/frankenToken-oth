@@ -548,6 +548,11 @@ class ForwardOutput(NamedTuple):
 class Engine:
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
+        if config.moe_bench_profile:  # 2026-11-23: every bench_profile lookup in this process reads this file
+            if not os.path.isfile(config.moe_bench_profile):
+                raise ValueError(f"--moe-bench-profile {config.moe_bench_profile}: no such file")
+            os.environ["FREETOKEN_BENCHBW_PATH"] = config.moe_bench_profile
+            logger.info(f"--moe-bench-profile pinned: fetch split reads {config.moe_bench_profile}")
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
         _ensure_expandable_segments()  # before the first CUDA allocation below
@@ -907,6 +912,8 @@ class Engine:
         if probe:
             from freetoken.moe.host_banks import HostResidency
 
+            if config.moe_layer_profile:
+                logger.warning_rank0("--moe-layer-profile is not used by the pin probe (middle-out); set FREETOKEN_PIN_BUDGET_GB to pick layers from it")
             requested_residency = [HostResidency.DEFERRED.value] * num_moe_layers
             cpu_layer_ids, decode_target, split_residency = frozenset(), None, False
         else:
@@ -959,8 +966,8 @@ class Engine:
         if len(self._moe_pool_groups) > 1 and cpu_layer_ids and not locked_fetch:
             raise ValueError(
                 "several MoE slot pools (--moe-cache-scope per-layer, or experts in several quant formats) need every MoE "
-                "layer to decode from the GPU slot cache; they combine with --moe-cpu-layers only for locked layers under "
-                "--moe-strategy hybrid unless --moe-locked-fetch is 0"
+                "layer to decode from the GPU slot cache; with --moe-cpu-layers they need --moe-strategy hybrid and locked "
+                "fetch on (--moe-locked-fetch auto or above 0), so --moe-locked-fetch 0 is not possible here"
             )
         self._moe_expert_counts = expert_counts if len(self._moe_pool_groups) > 1 else None
         if len(self._moe_pool_groups) == 1 and config.moe_cache_split != "equal":
@@ -1508,9 +1515,7 @@ class Engine:
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         stamps = graph_stamps.get()
         if stamps is not None and self.graph_runner.can_use_cuda_graph(batch):
-            if stamps.counter_fn is None and self.moe_offload_cache is not None:
-                cache = self.moe_offload_cache
-                stamps.counter_fn = lambda: cache.hybrid_stats[1].view(-1, 4) if cache.decode_target == "hybrid" else None
+            stamps.attach_moe(self.moe_offload_cache)
             stamps.after_sample()
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
@@ -1891,6 +1896,8 @@ def _auto_cpu_layers(config: EngineConfig, num_moe_layers: int, *, reserved: int
             f"pin budget {budget / 2**30:.2f} GiB, but the CPU MoE executor cannot "
             f"serve this model (see --moe-strategy cpu requirements)"
         )
+    if (ids := _profile_cpu_layers(config.moe_layer_profile, num_moe_layers, bank_bytes, budget)) is not None:
+        return ids
     n = min(num_moe_layers, math.ceil(num_moe_layers * (1 - budget / bank_bytes)))
     head = (n + 1) // 2
     ids = frozenset(range(head)) | frozenset(range(num_moe_layers - (n - head), num_moe_layers))
@@ -1898,6 +1905,39 @@ def _auto_cpu_layers(config: EngineConfig, num_moe_layers: int, *, reserved: int
         f"--moe-cpu-layers auto: banks {bank_bytes / 2**30:.2f} GiB > pin budget "
         f"{budget / 2**30:.2f} GiB; locking {n} head+tail MoE layers for CPU decode "
         f"({sorted(ids)})"
+    )
+    return ids
+
+
+def _profile_cpu_layers(path: str | None, num_moe_layers: int, bank_bytes: int, budget: int) -> frozenset[int] | None:
+    """Locked layers from a --moe-layer-profile: pin in pin_order while the layers' bytes fit the budget; None = use head+tail.
+
+    layer_bytes (GGUF expert-bank sizes) are scaled to sum to bank_bytes; without them every layer counts bank_bytes / L."""
+    if not path:
+        return None
+    import json
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            prof = json.load(f)
+        order = [int(l) for l in prof["pin_order"]]
+        if prof.get("num_moe_layers") != num_moe_layers or sorted(order) != list(range(num_moe_layers)):
+            raise ValueError(f"profile covers {prof.get('num_moe_layers')} MoE layers, the model has {num_moe_layers}")
+        lb = prof.get("layer_bytes")
+        sizes = ([b * bank_bytes / sum(lb) for b in lb] if lb and len(lb) == num_moe_layers and sum(lb) > 0
+                 else [bank_bytes / num_moe_layers] * num_moe_layers)
+    except Exception as exc:
+        logger.warning_rank0(f"--moe-layer-profile {path} not used ({exc}); locking head+tail layers instead")
+        return None
+    pinned, used = [], 0.0
+    for layer in order:
+        if used + sizes[layer] <= budget:
+            pinned.append(layer)
+            used += sizes[layer]
+    ids = frozenset(range(num_moe_layers)) - frozenset(pinned)
+    logger.info_rank0(
+        f"--moe-cpu-layers auto: banks {bank_bytes / 2**30:.2f} GiB > pin budget {budget / 2**30:.2f} GiB; "
+        f"layer profile pins {sorted(pinned)} ({used / 2**30:.2f} GiB), locking {len(ids)} MoE layers for CPU decode ({sorted(ids)})"
     )
     return ids
 
@@ -1912,6 +1952,7 @@ _DENSE_MOE_SETTINGS = {
     "moe_cache_scope": "unified",
     "moe_cache_split": "equal",
     "moe_cpu_layers": None,
+    "moe_layer_profile": None,
     "moe_cpu_threads": 0,
     "moe_hybrid_max_fetch": -1,
     "moe_locked_fetch": -1.0,

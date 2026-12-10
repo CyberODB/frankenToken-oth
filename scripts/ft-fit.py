@@ -30,6 +30,10 @@ Stages: 1 inventory/size check, 2 upgrades (MTP), 3 strategy, 4 memory ratio, 4s
   under the floor.
   Pre-flight (same undo): before any load, the model's arch and tensor types are checked against the engine's own tables
   (stop with a reason, --no-preflight overrides) and every fixed slot count is capped at the model's expert total.
+2026-11-23 (undo: ft-fit.py.bak-20261123-fetch, fit-flags.json and ft-speedprobe.py same suffix): MoE runs carry
+  --moe-bench-profile <speedprobe/benchbw/benchbw-sha8.json> (a snapshot of the live profile), so the card keeps its fetch
+  behavior; fetch flags (and the profile itself) are judged on "decode+total:p5k" (geometric mean); a 5K-decode drop
+  over 5% also blocks a flag; the stage 8 fill test adds nNk (3 needles) and steps down when the output breaks.
 Pass/fail comes from the probe's results.jsonl row (its exit code is 0 on a failed load), kills from the
 guard journal. Results go to speedprobe/fit/<model>.jsonl; a rerun reuses rows with the same name and args.
 Stdlib only, never imports torch.
@@ -40,6 +44,7 @@ import argparse
 import ctypes
 import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -109,6 +114,38 @@ TUNE_DIR = os.path.join(PROBE_OUT, "tune")  # <class>.json: the flags and parall
 MAP_DIR = os.path.join(PROBE_OUT, "token-maps")
 ENGINE_PY = os.environ.get("FT_FIT_PYTHON", r"E:\freetoken-rocm\.venv\Scripts\python.exe")  # make_token_map.py needs numpy
 KV8 = "fp8_per_token_head"
+# 2026-11-23: every MoE run carries --moe-bench-profile <snapshot> (the engine flag added the same day), so a later
+# `ft bench bw` rewrite of the live profile can't change a stamped card. Undo: *.bak-20261123-fetch
+BENCHBW_DIR = os.path.join(os.path.expanduser("~"), ".cache", "freetoken", "benchbw")
+SNAP_DIR = os.path.join(PROBE_OUT, "benchbw")
+PIN = "--moe-bench-profile"
+CTX_NEEDLES_MIN, CTX_TRIGRAM_MIN = 1, 0.5  # stage 8 fill: 0/3 needles or a looping answer = the context is not usable; 1/3 is a note only (LFM2 recall is weak even at 24K)
+
+
+def profile_snapshot() -> str | None:
+    """The profile the engine would read now (FREETOKEN_BENCHBW_PATH, else the newest benchbw/*.json), copied once to
+    speedprobe/benchbw/benchbw-<sha8>.json. None when there is no profile (the engine then uses its fixed fallbacks)."""
+    import hashlib
+    src = os.environ.get("FREETOKEN_BENCHBW_PATH")
+    if not src:
+        c = glob.glob(os.path.join(BENCHBW_DIR, "*.json"))
+        src = max(c, key=os.path.getmtime) if c else None
+    if not src or not os.path.isfile(src):
+        return None
+    data = open(src, "rb").read()
+    os.makedirs(SNAP_DIR, exist_ok=True)
+    dst = os.path.join(SNAP_DIR, f"benchbw-{hashlib.sha256(data).hexdigest()[:8]}.json")
+    if not os.path.isfile(dst):
+        with open(dst, "wb") as f:
+            f.write(data)
+    return dst
+
+
+def pin_last(args: list[str]) -> list[str]:
+    """Only the last --moe-bench-profile pair stays (a tune flag value overrides the fit's own pin)."""
+    idx = [i for i, x in enumerate(args) if x == PIN and i + 1 < len(args)]
+    drop = {j for i in idx[:-1] for j in (i, i + 1)}
+    return [x for j, x in enumerate(args) if j not in drop]
 
 
 # ---------- stage 1-2: no GPU ----------
@@ -148,6 +185,17 @@ def find_sidecars(arch: str, hidden: int | None) -> list[str]:
             if nextn and len(blocks) == 1 and a == arch and (hidden is None or h is None or int(h) == int(hidden)):
                 out.append((p, meta.get(f"{a}.expert_count")))
     return out
+
+
+def expert_layouts(tensors) -> int:
+    """2026-11-23: distinct per-layer (gate, up, down) expert quant layouts. Over 1 means several MoE slot pools, and the
+    engine then refuses CPU-only locked layers (--moe-locked-fetch 0); K_M quants usually mix Q6_K/Q5_K downs in."""
+    lay: dict[str, dict] = {}
+    for t in tensors:
+        m = re.match(r"blk\.(\d+)\.ffn_(gate|up|down|gate_up)_exps\.weight$", t["name"])
+        if m:
+            lay.setdefault(m[1], {})[m[2]] = t["type"]
+    return len({tuple(sorted(d.items())) for d in lay.values()})
 
 
 def inventory(model: str, vram_gib: float, desktop_gib: float, extra_gib: float) -> dict:
@@ -204,6 +252,7 @@ def inventory(model: str, vram_gib: float, desktop_gib: float, extra_gib: float)
         "model": model, "arch": arch, "layers": layers, "experts": g("expert_count"), "experts_used": g("expert_used_count"),
         "file_gib": round(total_b / GIB, 2), "experts_gib": round(experts_b / GIB, 2), "dense_gib": round(dense, 2),
         "expert_types": types, "gate_up_q8_layers": odd, "kv_bytes_per_token": kv_tok, "expert_slots": expert_slots,
+        "expert_layouts": expert_layouts(tensors),
         "tensor_types": sorted({t["type"] for t in tensors}), "sliding_window": g("attention.sliding_window"),
         "kv_gib_8k": round(kv8k, 3), "kv_gib_32k": round((kv_tok or 0) * 32768 / GIB, 3),
         "context_length": g("context_length"), "mmproj": mmproj, "mmproj_gib": round(mm_b / GIB, 2),
@@ -301,12 +350,16 @@ class Runner:
         self.runs = 0
         self.reused = 0
         self.log: list[dict] = []
+        self.pin: str | None = None  # 2026-11-23: bench profile snapshot added to every run's args (MoE models; set in ladder)
 
     def run(self, stage: str, label: str, args: list[str], tests: str = "decode", vision: bool = False,
             env: dict | None = None, base_args: bool = True, ctx: int | None = None) -> dict | None:
         """One guarded probe run; None when the run budget is spent."""
         name = f"fit-{self.tag}-{label}"[:90]
         ctx = self.ctx if ctx is None else ctx
+        if self.pin and PIN not in args:
+            args = list(args) + [PIN, self.pin]
+        args = pin_last(args)
         env = {**self.base_env, **(env or {})} or None
         key = json.dumps([name, args, tests, vision, env or {}, base_args] + ([ctx] if ctx else []) + [{"probe_env": self.probe_env}])
         if key in self.done:
@@ -330,7 +383,7 @@ class Runner:
             probe += ["--env", f"{k}={v}"]
         cmd = ["py", "scripts/gpu-guard.py", "--name", name, "--timeout", str(self.load_timeout + 900), "--"] + probe
         since = time.strftime("%Y-%m-%d %H:%M:%S")
-        print(f"  [{stage}] {label}: {' '.join(args)}{' +vision' if vision else ''}{' ' + str(env) if env else ''} ({tests}) ...", flush=True)
+        print(f"  [{stage}] {label} (run {self.runs}/{self.max_runs}): {' '.join(args)}{' +vision' if vision else ''}{' ' + str(env) if env else ''} ({tests}) ...", flush=True)
         t0 = time.time()
         envp = dict(os.environ, FT_GUARD_DIR=GUARD_DIR)
         p = subprocess.run(cmd, cwd=REPO, env=envp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -346,6 +399,8 @@ class Runner:
             r["tps"] = {t: row["tests"][t].get("decode_tps") for t in row["tests"]}
             r["prefill"] = {t: row["tests"][t].get("prefill_tps") for t in row["tests"]}
             r["text"] = row["tests"].get("decode", {}).get("text")
+            q = {t: {k: v[k] for k in ("needles", "needles_found", "trigram_ratio") if v.get(k) is not None} for t, v in row["tests"].items()}
+            r["quality"] = {t: v for t, v in q.items() if v}  # 2026-11-23: stage 8 reads the nNk needles and the pNk trigram ratio
             per = {t: v["per_req_tps"] for t, v in row["tests"].items() if v.get("per_req_tps") is not None}
             if per:  # 2026-11-12: the cN tests' tok/s of each request (their total is already in tps[cN])
                 r["per_req"] = per
@@ -533,6 +588,9 @@ def ladder(inv: dict, a) -> dict:
     if a.reserve_gib:
         R.base_env["FREETOKEN_DESKTOP_RESERVE_GB"] = str(a.reserve_gib)
     notes: list[str] = []
+    if inv.get("experts"):
+        R.pin = profile_snapshot()
+        notes.append(f"bench profile pinned: `{PIN} {R.pin}`" if R.pin else "no bench profile found: runs use the engine's fixed fetch fallbacks")
     best = None
     # stage 3 + 4: strategy, then memory ratio (each ratio run is also the strategy check)
     strategies = ["fused", "hybrid"] if inv["verdict"] == "fused" else ["hybrid"]
@@ -894,14 +952,21 @@ def kv8_row(R: "Runner", win: dict, vis: bool, env: dict | None, cap: int, confi
 def flag_tests(fl: dict) -> str:
     """A flag entry's probe tests: its "tests" (default "decode"), plus decode (the text check) and its metric's test."""
     ts = [t for t in str(fl.get("tests") or "decode").split(",") if t]
-    mt = str(fl.get("metric") or "decode").partition(":")[2]
-    return ",".join((["decode"] if "decode" not in ts else []) + ts + ([mt] if mt and mt not in ts else []))
+    for m in str(fl.get("metric") or "decode").split("+"):  # 2026-11-23: "a+b" metrics need every part's test
+        mt = m.partition(":")[2]
+        if mt and mt not in ts:
+            ts.append(mt)
+    return ",".join((["decode"] if "decode" not in ts else []) + ts)
 
 
 def flag_metric(r: dict | None, metric: str) -> float:
-    """decode: decode tok/s of the decode test; prefill:<test>: that test's prefill tok/s; total:<test>: its decode_tps (cN: all requests)."""
+    """decode: decode tok/s of the decode test; prefill:<test>: that test's prefill tok/s; total:<test>: its decode_tps (cN: all requests).
+    2026-11-23: "a+b" (e.g. decode+total:p5k) = geometric mean of the parts, so a fetch flag must help short decode and decode after a 5K prompt."""
     if not r or not r.get("ok"):
         return 0.0
+    if "+" in metric:
+        vs = [flag_metric(r, m) for m in metric.split("+")]
+        return round(math.prod(vs) ** (1 / len(vs)), 2) if all(vs) else 0.0
     kind, _, t = metric.partition(":")
     v = tps(r) if kind == "decode" else ((r.get("prefill") if kind == "prefill" else r.get("tps")) or {}).get(t)
     return float(v or 0)
@@ -946,15 +1011,27 @@ def flag_stage(R: "Runner", inv: dict, plain: dict) -> list[dict]:
                 return None
             ok = bool(r.get("ok"))
             same, m = ok and r.get("text") == plain.get("text"), flag_metric(r, metric)
-            checks = [("decode", tps(r), tps(ref)), ("5K prefill", (r.get("prefill") or {}).get("p5k"), (ref.get("prefill") or {}).get("p5k"))]
+            # 2026-11-23: "text": "numeric" entries (the fetch splits) move experts between the CPU and GPU kernels, which round
+            # differently, so the text can never match; they pass when the decode answer does not loop instead. Undo: drop the key.
+            tri = ((r.get("quality") or {}).get("decode") or {}).get("trigram_ratio")
+            numeric = fl.get("text") == "numeric" and ok and not same and tri is not None and tri >= CTX_TRIGRAM_MIN
+            checks = [("decode", tps(r), tps(ref)), ("5K prefill", (r.get("prefill") or {}).get("p5k"), (ref.get("prefill") or {}).get("p5k")),
+                      ("5K decode", (r.get("tps") or {}).get("p5k"), (ref.get("tps") or {}).get("p5k"))]  # 2026-11-23
             worse = [f"{n} {new} vs {old}" for n, new, old in checks if ok and new and old and new < old * (1 - FLAG_WORSE)]
             said.append((f"`{v}`: " if fl.get("values") else "") + fmt(r) + ("" if metric == "decode" or not ok else f"; {metric} {m} vs {ref_m}")
-                        + ("; text identical" if same else ("; TEXT DIFFERS" if ok else "")) + (f"; worse: {', '.join(worse)}" if worse else ""))
+                        + ("; text identical" if same else (f"; text differs, no loop (trigram {tri}; numeric entry)" if numeric else ("; TEXT DIFFERS" if ok else ""))) + (f"; worse: {', '.join(worse)}" if worse else ""))
             return {"label": label, "value": v, "ok": ok, "metric": m if ok else None, "ref": ref_m, "text_same": same, "worse": worse,
-                    "pass": bool(fl.get("lossless") is True and same and ref_m and m > ref_m * (1 + SAME) and not worse)}
+                    "pass": bool(fl.get("lossless") is True and (same or numeric) and ref_m and m > ref_m * (1 + SAME) and not worse)}
 
         for v in values(fl):
-            row = one(f"{plain['label']}-{fid}" + ("-" + re.sub(r"[^a-z0-9.]+", "", (v.split() or ["x"])[-1].lower()) if fl.get("values") else ""), v)
+            last = (v.split() or ["x"])[-1]
+            if fl["name"] == "--moe-locked-fetch" and last == "0" and (inv.get("expert_layouts") or 1) > 1:
+                # 2026-11-23: the engine refuses it at load (several slot pools need locked layers to fetch); undo: drop this if
+                said.append(f"0 not run: experts in {inv['expert_layouts']} quant layouts need locked fetch on")
+                continue
+            if "/" in last or "\\" in last:  # 2026-11-23: a path value labels by its file stem, so "-again" stays inside the [:90] name
+                last = os.path.splitext(os.path.basename(last))[0]
+            row = one(f"{plain['label']}-{fid}" + ("-" + re.sub(r"[^a-z0-9.]+", "", last.lower()) if fl.get("values") else ""), v)
             if row is None:
                 spent = True
                 break
@@ -1179,11 +1256,23 @@ def ctx_stage(R: "Runner", inv: dict, win: dict, vis: bool, notes: list[str], fi
         fill = top
         for _ in range(3):
             k = max(1, (fill - 1500) // 1000)
-            r = R.run("8-ctx", f"{win['label']}-fill{k}k", win["args"], tests=f"decode,p{k}k", vision=vis, env=env, base_args=ba, ctx=cap)
+            r = R.run("8-ctx", f"{win['label']}-fill{k}k", win["args"], tests=f"decode,p{k}k,n{k}k", vision=vis, env=env, base_args=ba, ctx=cap)
             if r is None:
                 notes.append("context fill test skipped: run budget spent")
                 break
             out["fill_k"] = k
+            q = r.get("quality") or {}
+            nf, tri = (q.get(f"n{k}k") or {}).get("needles_found"), (q.get(f"p{k}k") or {}).get("trigram_ratio")
+            out.update(needles=nf, trigram=tri)
+            if r["ok"] and ((nf is not None and nf < CTX_NEEDLES_MIN) or (tri is not None and tri < CTX_TRIGRAM_MIN)):
+                # 2026-11-23: LFM2 at 48K loaded and ran at speed but looped; speed alone must not stamp a context
+                notes.append(f"{k}K prompt loads but output breaks (needles {nf}/3, trigram {tri}): stepping the context down")
+                fill = fill * 3 // 4 // 1024 * 1024
+                top = fill
+                out["ctx"] = fill
+                continue
+            if r["ok"] and nf is not None and nf < 2:
+                notes.append(f"{k}K prompt: only {nf}/3 needles recalled (no loop): context kept, recall is weak")
             if r["ok"]:
                 out.update(ok=True, ctx=top // 1024 * 1024, tps=r["tps"].get(f"p{k}k"))
                 return out
@@ -1307,7 +1396,7 @@ def card(res: dict) -> str:
         keep_env = {f["name"]: f["value"] for f in res["flags"] if f.get("keep") and f["kind"] == "env"}
         keep_args = [x for f in res["flags"] if f.get("keep") and f["kind"] == "arg" for x in f["value"].split()]
         vis_ok = confirm is not None and confirm.get("ok") and confirm.get("vision")
-        launch = win["args"] + keep_args + ([] if vis_ok or not inv["mmproj"] else ["--mm-disable", "vision"])
+        launch = pin_last(win["args"] + keep_args + ([] if vis_ok or not inv["mmproj"] else ["--mm-disable", "vision"]))
         base = serve_base(launch)
         L += ["## Recommended launch", "", "```", f"ft serve --model-path \"{inv['model']}\"{base} {' '.join(launch)}", "```", ""]
         if res.get("reserve"):
@@ -1436,6 +1525,7 @@ def winner(res: dict) -> dict:
     if head and not cache:  # OpenFT refuses a head on a card with no expert cache: keep the spec args as plain args
         args, head = args + spec_args, None
     args += keep_args + ([] if vis_ok or not inv["mmproj"] else ["--mm-disable", "vision"])
+    args = pin_last(args)  # 2026-11-23: one bench profile pin (a tune's kept profile wins over the fit's snapshot)
     ram = [r["min_ram_gib"] for r in (win, confirm) if r and r.get("min_ram_gib") is not None]
     vram = [r["max_vram_gib"] for r in (win, confirm) if r and r.get("max_vram_gib") is not None]
     # tps is the as-stamped run's (the whole launch line in one process); ladder_tps is the same config's earlier ladder run

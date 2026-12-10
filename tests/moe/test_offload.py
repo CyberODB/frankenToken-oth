@@ -1052,6 +1052,14 @@ def test_locked_hybrid_layer_fetches_through_staging_in_a_graph(monkeypatch, mem
     # memops: the GPU waits on the doorbell with a stream memop, else the gather kernel spins on it
     from types import SimpleNamespace
 
+    if memops:
+        from freetoken.kernel import _cpu_moe
+
+        # 2026-11-23: same probe as CpuMoEExecutor; where it fails (gfx1201/ROCm) the engine never takes this path
+        # (it falls back to the kernel doorbell + spin-wait, i.e. memops=False here). Undo: test_offload.py.bak-20261123-memops
+        if not _cpu_moe.memops_probe(torch.cuda.current_stream().cuda_stream):
+            pytest.skip("stream memops unavailable on this device; the engine uses the spin-wait path ([False])")
+
     from freetoken.moe.locked_fetch import attach_locked_fetch, settle_banks
 
     monkeypatch.setenv("FREETOKEN_LOCKED_FETCH_THREADS", "2")

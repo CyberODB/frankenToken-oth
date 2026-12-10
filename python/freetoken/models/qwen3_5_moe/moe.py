@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import os
 
 import torch
+from freetoken.kernel.graph_stamps import fine as _fine
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,
@@ -77,6 +78,7 @@ class Qwen3_5MoE(BaseOP):
         )
         self.shared_expert_gate = LinearReplicated(config.hidden_size, 1, has_bias=False)
         self._gate_pad_w: torch.Tensor | None = None
+        self._stamp_lid = -1 if layer_id is None else layer_id  # 2026-11-23 fine stamps (undo: moe.py.bak-20261123-stamps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
@@ -84,9 +86,13 @@ class Qwen3_5MoE(BaseOP):
         # Compute the router + shared expert BEFORE the routed experts: the fused MoE
         # kernel may write into ``hidden_states`` in place, which would corrupt the
         # shared expert's input (HF also evaluates the shared expert first).
+        lid = self._stamp_lid
         router_logits = self.gate.forward(hidden_states)
+        _fine("router", lid)
         shared = self.shared_expert.forward(hidden_states)
+        _fine("shared expert", lid)
         shared = shared * torch.sigmoid(self._shared_gate(hidden_states))
+        _fine("shared gate (gemv+sigmoid+mul)", lid)
         routed = self.experts.forward(hidden_states=hidden_states, router_logits=router_logits)
         return (routed + shared).view(num_tokens, hidden_dim)
 

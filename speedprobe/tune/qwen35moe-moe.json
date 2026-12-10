@@ -1,14 +1,16 @@
 {
  "class": "qwen35moe-moe",
- "model": "E:\\ai-hot\\qwen38-35b-distill_iq3m.gguf",
- "when": "2026-11-14 06:44",
+ "model": "E:/ai-models/ft-models/Jackrong_Qwopus3.6-35B-A3B-v1-MTP-GGUF/Qwopus3.6-35B-A3B-v1-MTP-Q3_K_M.gguf",
+ "when": "2026-11-23 02:04",
  "plain_args": [
   "--moe-strategy",
   "hybrid",
   "--memory-ratio",
-  "0.80"
+  "0.80",
+  "--moe-bench-profile",
+  "E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-614c6444.json"
  ],
- "plain_tps": 96.59,
+ "plain_tps": 93.07,
  "flags": [
   {
    "id": "cpu-threads-6",
@@ -18,17 +20,17 @@
    "lossless": true,
    "status": "safe",
    "note": "doc 18 phase 1: coordinator and spin threads share 8 cores",
-   "result": "decode 95.28 tok/s; minRAM 4.12 GiB, maxVRAM 14.88 GiB; text identical",
+   "result": "decode_warm 87.23 tok/s, decode 93.82 tok/s; minRAM 2.09 GiB, maxVRAM 13.05 GiB; text identical",
    "keep": false,
-   "metric_value": 95.28,
-   "ref_value": 96.59,
+   "metric_value": 93.82,
+   "ref_value": 93.07,
    "variants": [
     {
      "label": "hybrid-r80-cputhreads6",
      "value": "--moe-cpu-threads 6",
      "ok": true,
-     "metric": 95.28,
-     "ref": 96.59,
+     "metric": 93.82,
+     "ref": 93.07,
      "text_same": true,
      "worse": [],
      "pass": false
@@ -43,17 +45,17 @@
    "lossless": true,
    "status": "safe",
    "note": "doc 18 phase 1",
-   "result": "decode 100.37 tok/s; minRAM 4.54 GiB, maxVRAM 14.88 GiB; text identical | second run | FAIL: available RAM 0.88 GiB under 0.9 -> The guard stopped it: host RAM ran critically low. Try: close big apps, lower the context or KV, or a smaller quant.; minRAM 0.84 GiB, maxVRAM 9.25 GiB | gain not repeated",
+   "result": "decode_warm 85.35 tok/s, decode 92.59 tok/s; minRAM 2.05 GiB, maxVRAM 13.05 GiB; text identical",
    "keep": false,
-   "metric_value": 100.37,
-   "ref_value": 96.59,
+   "metric_value": 92.59,
+   "ref_value": 93.07,
    "variants": [
     {
      "label": "hybrid-r80-cputhreads8",
      "value": "--moe-cpu-threads 8",
      "ok": true,
-     "metric": 100.37,
-     "ref": 96.59,
+     "metric": 92.59,
+     "ref": 93.07,
      "text_same": true,
      "worse": [],
      "pass": false
@@ -78,34 +80,49 @@
    "status": "safe",
    "values": [
     "--moe-hybrid-max-fetch 0",
+    "--moe-hybrid-max-fetch 1",
     "--moe-hybrid-max-fetch 2",
     "--moe-hybrid-max-fetch 4"
    ],
    "note": "2026-11-12: fixed caps against auto (-1, from the ft bench bw profile; 0 = every miss on the CPU). Values are a first pick, not from the code.",
-   "value": "--moe-hybrid-max-fetch 2",
-   "result": "`--moe-hybrid-max-fetch 0`: decode 24.58 tok/s; minRAM 4.56 GiB, maxVRAM 14.84 GiB; TEXT DIFFERS; worse: decode 24.58 vs 96.59 | `--moe-hybrid-max-fetch 2`: decode 96.9 tok/s; minRAM 4.27 GiB, maxVRAM 14.84 GiB; TEXT DIFFERS | `--moe-hybrid-max-fetch 4`: decode 94.11 tok/s; minRAM 4.26 GiB, maxVRAM 14.85 GiB; TEXT DIFFERS",
+   "tests": "decode,p5k",
+   "metric": "decode+total:p5k",
+   "text": "numeric",
+   "value": "--moe-hybrid-max-fetch 1",
+   "result": "`--moe-hybrid-max-fetch 0`: decode_warm 74.91 tok/s, decode 82.21 tok/s, p5k 78.21 tok/s; minRAM 2.52 GiB, maxVRAM 13.66 GiB; decode+total:p5k 80.19 vs 89.85; text differs, no loop (trigram 0.99; numeric entry); worse: decode 82.21 vs 92.03, 5K decode 78.21 vs 87.72 | `--moe-hybrid-max-fetch 1`: decode_warm 85.86 tok/s, decode 92.83 tok/s, p5k 88.85 tok/s; minRAM 2.41 GiB, maxVRAM 13.66 GiB; decode+total:p5k 90.82 vs 89.85; text identical | `--moe-hybrid-max-fetch 2`: decode_warm 85.06 tok/s, decode 92.98 tok/s, p5k 88.34 tok/s; minRAM 2.29 GiB, maxVRAM 13.66 GiB; decode+total:p5k 90.63 vs 89.85; text differs, no loop (trigram 0.995; numeric entry) | `--moe-hybrid-max-fetch 4`: decode_warm 84.67 tok/s, decode 91.71 tok/s, p5k 86.55 tok/s; minRAM 2.27 GiB, maxVRAM 13.66 GiB; decode+total:p5k 89.09 vs 89.85; text differs, no loop (trigram 0.995; numeric entry)",
    "keep": false,
-   "metric_value": 96.9,
-   "ref_value": 96.59,
+   "metric_value": 90.82,
+   "ref_value": 89.85,
    "variants": [
     {
      "label": "hybrid-r80-hybridmaxfetch-0",
      "value": "--moe-hybrid-max-fetch 0",
      "ok": true,
-     "metric": 24.58,
-     "ref": 96.59,
+     "metric": 80.19,
+     "ref": 89.85,
      "text_same": false,
      "worse": [
-      "decode 24.58 vs 96.59"
+      "decode 82.21 vs 92.03",
+      "5K decode 78.21 vs 87.72"
      ],
+     "pass": false
+    },
+    {
+     "label": "hybrid-r80-hybridmaxfetch-1",
+     "value": "--moe-hybrid-max-fetch 1",
+     "ok": true,
+     "metric": 90.82,
+     "ref": 89.85,
+     "text_same": true,
+     "worse": [],
      "pass": false
     },
     {
      "label": "hybrid-r80-hybridmaxfetch-2",
      "value": "--moe-hybrid-max-fetch 2",
      "ok": true,
-     "metric": 96.9,
-     "ref": 96.59,
+     "metric": 90.63,
+     "ref": 89.85,
      "text_same": false,
      "worse": [],
      "pass": false
@@ -114,8 +131,8 @@
      "label": "hybrid-r80-hybridmaxfetch-4",
      "value": "--moe-hybrid-max-fetch 4",
      "ok": true,
-     "metric": 94.11,
-     "ref": 96.59,
+     "metric": 89.09,
+     "ref": 89.85,
      "text_same": false,
      "worse": [],
      "pass": false
@@ -133,18 +150,21 @@
     "--moe-locked-max-fetch 16"
    ],
    "note": "2026-11-12: default 8; applies only to layers left locked by --moe-cpu-layers auto; costs pinned staging per bank",
-   "value": "--moe-locked-max-fetch 4",
-   "result": "`--moe-locked-max-fetch 4`: decode 96.73 tok/s; minRAM 4.34 GiB, maxVRAM 14.84 GiB; text identical | `--moe-locked-max-fetch 16`: decode 96.38 tok/s; minRAM 4.19 GiB, maxVRAM 14.84 GiB; text identical",
+   "tests": "decode,p5k",
+   "metric": "decode+total:p5k",
+   "text": "numeric",
+   "value": "--moe-locked-max-fetch 16",
+   "result": "`--moe-locked-max-fetch 4`: decode_warm 85.57 tok/s, decode 92.27 tok/s, p5k 88.27 tok/s; minRAM 2.41 GiB, maxVRAM 13.66 GiB; decode+total:p5k 90.25 vs 89.85; text identical | `--moe-locked-max-fetch 16`: decode_warm 86.08 tok/s, decode 93.2 tok/s, p5k 88.0 tok/s; minRAM 2.44 GiB, maxVRAM 13.66 GiB; decode+total:p5k 90.56 vs 89.85; text identical",
    "keep": false,
-   "metric_value": 96.73,
-   "ref_value": 96.59,
+   "metric_value": 90.56,
+   "ref_value": 89.85,
    "variants": [
     {
      "label": "hybrid-r80-lockedmaxfetch-4",
      "value": "--moe-locked-max-fetch 4",
      "ok": true,
-     "metric": 96.73,
-     "ref": 96.59,
+     "metric": 90.25,
+     "ref": 89.85,
      "text_same": true,
      "worse": [],
      "pass": false
@@ -153,11 +173,98 @@
      "label": "hybrid-r80-lockedmaxfetch-16",
      "value": "--moe-locked-max-fetch 16",
      "ok": true,
-     "metric": 96.38,
-     "ref": 96.59,
+     "metric": 90.56,
+     "ref": 89.85,
      "text_same": true,
      "worse": [],
      "pass": false
+    }
+   ]
+  },
+  {
+   "id": "locked-fetch",
+   "kind": "arg",
+   "name": "--moe-locked-fetch",
+   "values": [
+    "--moe-locked-fetch 0",
+    "--moe-locked-fetch 0.15",
+    "--moe-locked-fetch 0.33"
+   ],
+   "tests": "decode,p5k",
+   "metric": "decode+total:p5k",
+   "lossless": true,
+   "status": "safe",
+   "note": "2026-11-23: fixed share of locked-layer misses fetched to the GPU, against auto (p/(2p+c) from the profile; cap 1 with no row). 0 = CPU only",
+   "text": "numeric",
+   "value": "--moe-locked-fetch 0.33",
+   "result": "`--moe-locked-fetch 0`: FAIL: server exited (15) during load; see E:\\freetoken-021\\speedprobe\\fit-qwopus3-6-35b-a3b-v1-mtp-q3-k-m-hybrid-r80-lockedfetch-0.log; minRAM 8.71 GiB, maxVRAM 3.13 GiB | `--moe-locked-fetch 0.15`: decode_warm 71.38 tok/s, decode 79.63 tok/s, p5k 72.94 tok/s; minRAM 2.5 GiB, maxVRAM 13.66 GiB; decode+total:p5k 76.21 vs 89.85; text differs, no loop (trigram 0.98; numeric entry); worse: decode 79.63 vs 92.03, 5K decode 72.94 vs 87.72 | `--moe-locked-fetch 0.33`: decode_warm 86.99 tok/s, decode 96.6 tok/s, p5k 91.71 tok/s; minRAM 2.85 GiB, maxVRAM 13.66 GiB; decode+total:p5k 94.12 vs 89.85; text differs, no loop (trigram 0.995; numeric entry) | second run | `--moe-locked-fetch 0.33`: decode_warm 86.76 tok/s, decode 96.52 tok/s, p5k 90.28 tok/s; minRAM 2.9 GiB, maxVRAM 13.66 GiB; decode+total:p5k 93.35 vs 89.85; text differs, no loop (trigram 0.995; numeric entry)",
+   "keep": true,
+   "metric_value": 93.73,
+   "ref_value": 89.85,
+   "variants": [
+    {
+     "label": "hybrid-r80-lockedfetch-0",
+     "value": "--moe-locked-fetch 0",
+     "ok": false,
+     "metric": null,
+     "ref": 89.85,
+     "text_same": false,
+     "worse": [],
+     "pass": false
+    },
+    {
+     "label": "hybrid-r80-lockedfetch-0.15",
+     "value": "--moe-locked-fetch 0.15",
+     "ok": true,
+     "metric": 76.21,
+     "ref": 89.85,
+     "text_same": false,
+     "worse": [
+      "decode 79.63 vs 92.03",
+      "5K decode 72.94 vs 87.72"
+     ],
+     "pass": false
+    },
+    {
+     "label": "hybrid-r80-lockedfetch-0.33",
+     "value": "--moe-locked-fetch 0.33",
+     "ok": true,
+     "metric": 93.73,
+     "ref": 89.85,
+     "text_same": false,
+     "worse": [],
+     "pass": true
+    }
+   ]
+  },
+  {
+   "id": "bench-profile",
+   "kind": "arg",
+   "name": "--moe-bench-profile",
+   "values": [
+    "--moe-bench-profile E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-5b101c80.json"
+   ],
+   "tests": "decode,p5k",
+   "metric": "decode+total:p5k",
+   "lossless": true,
+   "status": "safe",
+   "note": "2026-11-23: other `ft bench bw` profiles against the fit's own snapshot of the live one (live = E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-614c6444.json); bak = before the 11/22 rewrite, new = the 11/22 16:49 rewrite",
+   "text": "numeric",
+   "value": "--moe-bench-profile E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-5b101c80.json",
+   "result": "`--moe-bench-profile E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-5b101c80.json`: decode_warm 86.89 tok/s, decode 97.76 tok/s, p5k 91.6 tok/s; minRAM 2.82 GiB, maxVRAM 13.66 GiB; decode+total:p5k 94.63 vs 89.85; text differs, no loop (trigram 0.995; numeric entry) | second run | `--moe-bench-profile E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-5b101c80.json`: decode_warm 86.46 tok/s, decode 98.05 tok/s, p5k 91.22 tok/s; minRAM 2.79 GiB, maxVRAM 13.66 GiB; decode+total:p5k 94.57 vs 89.85; text differs, no loop (trigram 0.995; numeric entry)",
+   "keep": true,
+   "metric_value": 94.6,
+   "ref_value": 89.85,
+   "variants": [
+    {
+     "label": "hybrid-r80-benchprofile-benchbw5b101c80",
+     "value": "--moe-bench-profile E:\\freetoken-021\\speedprobe\\benchbw\\benchbw-5b101c80.json",
+     "ok": true,
+     "metric": 94.6,
+     "ref": 89.85,
+     "text_same": false,
+     "worse": [],
+     "pass": true
     }
    ]
   },
@@ -174,32 +281,34 @@
    "tests": "decode,p5k",
    "metric": "prefill:p5k",
    "note": "2026-11-12: default chunk is 8192 (scheduler config); judged on 5K-prompt prefill speed",
-   "value": "--max-prefill-length 2048",
-   "result": "`--max-prefill-length 2048`: decode 97.1 tok/s, p5k 89.66 tok/s; minRAM 4.18 GiB, maxVRAM 15.06 GiB; prefill:p5k 1570.6 vs 2181.7; text identical; worse: 5K prefill 1570.6 vs 2181.7 | `--max-prefill-length 4096`: FAIL: available RAM 0.79 GiB under 0.9 -> The guard stopped it: host RAM ran critically low. Try: close big apps, lower the context or KV, or a smaller quant.; minRAM 0.72 GiB, maxVRAM 14.34 GiB",
+   "value": "--max-prefill-length 4096",
+   "result": "`--max-prefill-length 2048`: decode_warm 85.87 tok/s, decode 92.29 tok/s, p5k 88.77 tok/s; minRAM 2.79 GiB, maxVRAM 13.31 GiB; prefill:p5k 1246.3 vs 2130.9; text identical; worse: 5K prefill 1246.3 vs 2130.9 | `--max-prefill-length 4096`: decode_warm 85.78 tok/s, decode 92.68 tok/s, p5k 88.08 tok/s; minRAM 2.49 GiB, maxVRAM 13.54 GiB; prefill:p5k 1598.9 vs 2130.9; text identical; worse: 5K prefill 1598.9 vs 2130.9",
    "keep": false,
-   "metric_value": 1570.6,
-   "ref_value": 2181.7,
+   "metric_value": 1598.9,
+   "ref_value": 2130.9,
    "variants": [
     {
      "label": "hybrid-r80-prefillchunk-2048",
      "value": "--max-prefill-length 2048",
      "ok": true,
-     "metric": 1570.6,
-     "ref": 2181.7,
+     "metric": 1246.3,
+     "ref": 2130.9,
      "text_same": true,
      "worse": [
-      "5K prefill 1570.6 vs 2181.7"
+      "5K prefill 1246.3 vs 2130.9"
      ],
      "pass": false
     },
     {
      "label": "hybrid-r80-prefillchunk-4096",
      "value": "--max-prefill-length 4096",
-     "ok": false,
-     "metric": null,
-     "ref": 2181.7,
-     "text_same": false,
-     "worse": [],
+     "ok": true,
+     "metric": 1598.9,
+     "ref": 2130.9,
+     "text_same": true,
+     "worse": [
+      "5K prefill 1598.9 vs 2130.9"
+     ],
      "pass": false
     }
    ]
@@ -213,17 +322,17 @@
    "status": "safe",
    "tests": "decode,p5k",
    "note": "2026-11-12: one slot pool per layer (equal split) against the unified pool",
-   "result": "decode 103.11 tok/s, p5k 97.14 tok/s; minRAM 0.85 GiB, maxVRAM 15.11 GiB; TEXT DIFFERS",
+   "result": "decode_warm 84.01 tok/s, decode 91.77 tok/s, p5k 87.46 tok/s; minRAM 2.54 GiB, maxVRAM 13.66 GiB; TEXT DIFFERS",
    "keep": false,
-   "metric_value": 103.11,
-   "ref_value": 97.44,
+   "metric_value": 91.77,
+   "ref_value": 92.03,
    "variants": [
     {
      "label": "hybrid-r80-cachescopeperlayer",
      "value": "--moe-cache-scope per-layer",
      "ok": true,
-     "metric": 103.11,
-     "ref": 97.44,
+     "metric": 91.77,
+     "ref": 92.03,
      "text_same": false,
      "worse": [],
      "pass": false
@@ -265,26 +374,6 @@
    "result": "not run (candidate)"
   },
   {
-   "id": "kv-cache-fp8",
-   "kind": "arg",
-   "name": "--kv-cache-dtype",
-   "value": "--kv-cache-dtype fp8_per_token_head",
-   "lossless": false,
-   "status": "candidate",
-   "note": "2026-11-13 (upstream #894): 8-bit KV, about half the KV memory, so more context per GB. Lossy, so never auto-kept. Needs --dtype bfloat16; never loaded on ROCm. int8_per_token_head is the other format.",
-   "result": "not run (candidate)"
-  },
-  {
-   "id": "spec-token-map",
-   "kind": "arg",
-   "name": "--speculative-token-map",
-   "value": "",
-   "lossless": true,
-   "status": "candidate",
-   "note": "2026-11-13 (upstream #892): MTP draft scores only the ids in a map file; target still verifies the whole vocabulary. Needs a file from scripts/make_token_map.py MODEL (tokenizer only) and belongs in the spec stage (MTP on), not here.",
-   "result": "not run (candidate)"
-  },
-  {
    "id": "online-quant-df11",
    "kind": "arg",
    "name": "--online-quant",
@@ -302,15 +391,15 @@
     "graph_bs": 2,
     "extra": null,
     "ok": true,
-    "total_tps": 168.37,
+    "total_tps": 174.21,
     "per_req_tps": [
-     84.02,
-     84.25
+     87.01,
+     86.94
     ],
-    "single_tps": 103.66,
-    "kv_tokens": 214339,
-    "max_vram_gib": 14.5,
-    "min_ram_gib": 1.17,
+    "single_tps": 92.87,
+    "kv_tokens": 87851,
+    "max_vram_gib": 13.02,
+    "min_ram_gib": 2.46,
     "error": null
    },
    {
@@ -318,62 +407,53 @@
     "graph_bs": 4,
     "extra": null,
     "ok": true,
-    "total_tps": 223.19,
+    "total_tps": 233.3,
     "per_req_tps": [
-     55.69,
-     55.8,
-     55.8,
-     55.8
+     58.24,
+     58.24,
+     58.24,
+     58.21
     ],
-    "single_tps": 104.13,
-    "kv_tokens": 176611,
-    "max_vram_gib": 14.55,
-    "min_ram_gib": 1.45,
+    "single_tps": 92.43,
+    "kv_tokens": 50123,
+    "max_vram_gib": 13.05,
+    "min_ram_gib": 2.55,
     "error": null
    },
    {
     "n": 8,
     "graph_bs": 8,
     "extra": null,
-    "ok": true,
-    "total_tps": 264.71,
-    "per_req_tps": [
-     33.03,
-     33.07,
-     33.07,
-     33.07,
-     33.07,
-     33.07,
-     33.07,
-     33.07
-    ],
-    "single_tps": 103.88,
-    "kv_tokens": 101155,
-    "max_vram_gib": 14.58,
-    "min_ram_gib": 1.72,
-    "error": null
+    "ok": false,
+    "total_tps": null,
+    "per_req_tps": null,
+    "single_tps": null,
+    "kv_tokens": null,
+    "max_vram_gib": 10.24,
+    "min_ram_gib": 8.31,
+    "error": "server exited (15) during load; see E:\\freetoken-021\\speedprobe\\fit-qwopus3-6-35b-a3b-v1-mtp-q3-k-m-hybrid-r80-par8.log"
    },
    {
     "n": 4,
     "graph_bs": 1,
     "extra": null,
     "ok": true,
-    "total_tps": 56.87,
+    "total_tps": 54.3,
     "per_req_tps": [
-     14.19,
-     14.26,
-     14.26,
-     14.26
+     13.58,
+     13.55,
+     13.58,
+     13.58
     ],
-    "single_tps": 103.81,
-    "kv_tokens": 176611,
-    "max_vram_gib": 14.51,
-    "min_ram_gib": 1.81,
+    "single_tps": 92.9,
+    "kv_tokens": 50123,
+    "max_vram_gib": 13.01,
+    "min_ram_gib": 2.43,
     "error": null
    }
   ],
-  "best_n": 8,
-  "plain_tps": 96.59,
+  "best_n": 4,
+  "plain_tps": 93.07,
   "extra": null
  }
 }

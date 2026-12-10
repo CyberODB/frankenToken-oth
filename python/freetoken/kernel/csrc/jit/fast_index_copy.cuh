@@ -495,6 +495,12 @@ __global__ __launch_bounds__(kNumThreads) void fast_index_copy_multi(
     const __grid_constant__ MultiIndexCopyParams p
 ) {
     if (p.wait_flag != nullptr) {
+        // Nothing to fetch: skip the host-flag spin and the system fence (an empty locked step
+        // cost ~26 us vs ~6 us pinned). valid_length is device memory written earlier on this
+        // stream, and the same for every thread, so the whole block leaves before __syncthreads.
+        if (p.valid_length != nullptr && p.valid_length[0] <= 0) {
+            return;
+        }
         if (threadIdx.x == 0) {
             while (*p.wait_flag < 1) {
 #if !FREETOKEN_USE_ROCM && __CUDA_ARCH__ >= 700

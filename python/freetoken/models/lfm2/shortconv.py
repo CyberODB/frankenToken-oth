@@ -95,6 +95,19 @@ class Lfm2ShortConv(BaseOP):
         )
         return pool.slot_state(LFM2_CONV_STATE, self.layer_id)
 
+    def _weight_as(self, dtype: torch.dtype) -> torch.Tensor:
+        w = self.conv_weight
+        if w.dtype == dtype:
+            return w
+        key = (dtype, w.device, w.data_ptr(), w._version)
+        hit = getattr(self, "_weight_cast", None)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        cast = w.to(dtype)
+        if not torch.cuda.is_current_stream_capturing():  # never keep a tensor allocated inside a graph capture
+            self._weight_cast = (key, cast)
+        return cast
+
     @nvtx_annotate("ShortConv")
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()
@@ -110,8 +123,18 @@ class Lfm2ShortConv(BaseOP):
         b, c, x = self.in_proj.forward(hidden_states).chunk(3, dim=-1)
         bx = b * x
         states = self._states(pool)
-        weight = self.conv_weight.to(bx.dtype)
-        slots = fla.cache_indices.to(torch.int64)
+        # 2026-11-23: casts hoisted (undo: shortconv.py.bak-20261123-casts). The weight is cast once per dtype, the
+        # slots once per forward (FLAMetadata is built per forward; under a graph the one captured cast replays).
+        weight = self._weight_as(bx.dtype)
+        # tagged with the capture state: graph.py runs an eager warm-up and then the capture on the same FLAMetadata,
+        # so the capture must cast again inside the graph rather than bake in the warm-up's tensor
+        capturing = torch.cuda.is_current_stream_capturing()
+        hit = getattr(fla, "_slots_i64", None)
+        if hit is not None and hit[0] == capturing:
+            slots = hit[1]
+        else:
+            slots = fla.cache_indices.to(torch.int64)
+            fla._slots_i64 = (capturing, slots)
         if not batch.is_prefill:
             if batch.phase == "verify" or bx.shape[0] != slots.numel():
                 # the engine rejects speculative decoding at config time (lfm2_conv declares no verify handler)

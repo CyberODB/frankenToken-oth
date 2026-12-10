@@ -1201,14 +1201,21 @@ class OffloadMoeCache:
         }
 
     def decode_stats_line(self) -> str | None:
-        """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line; zeroes the counters."""
+        """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line.
+
+        2026-11-23: diffs against a snapshot instead of zeroing the counters, so the graph-stamps
+        "routes per step" line (which diffs the same counters) is not wiped every scheduler log line
+        (undo: offload_cache.py.bak-20261123-stats)."""
         if self.decode_target == "hybrid":
-            rows = torch.stack([self.stat_steps_layer, self.stat_active_layer, self.stat_missing_layer, self.stat_fetched_layer], 1).tolist()
+            cur = torch.stack([self.stat_steps_layer, self.stat_active_layer, self.stat_missing_layer, self.stat_fetched_layer], 1).cpu()
         else:
             # offload copies every miss
             cols = self.lru_stats.t()
-            rows = torch.stack([cols[Stat.CALLS], cols[Stat.ACTIVE], cols[Stat.MISS], cols[Stat.MISS]], 1).tolist()
-        self.reset_stats()
+            cur = torch.stack([cols[Stat.CALLS], cols[Stat.ACTIVE], cols[Stat.MISS], cols[Stat.MISS]], 1).cpu()
+        prev, self._stats_line_prev = getattr(self, "_stats_line_prev", None), cur
+        # counters zeroed since the snapshot (reset_stats, a rebuild): count from zero
+        delta = cur if prev is None or prev.shape != cur.shape or bool((cur < prev).any()) else cur - prev
+        rows = delta.tolist()
         groups = (("pinned", [l for l in range(self.num_layers) if l not in self.cpu_layer_ids]), ("locked", sorted(self.locked_hybrid)))
         parts = []
         for name, layers in groups:

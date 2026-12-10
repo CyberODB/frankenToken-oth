@@ -101,6 +101,8 @@ def _usable_profile(
             f"({gpu_name!r}); ignoring it"
         )
         return None
+    if explicit:  # 2026-11-23: proof in the serve log that a pinned profile (--moe-bench-profile) was read
+        logger.info(f"benchbw profile read: {src}")
     return prof
 
 

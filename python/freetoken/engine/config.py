@@ -79,6 +79,9 @@ class EngineConfig:
     # fraction ("0.5"). None/"" = all layers on GPU (plain offload). --moe-strategy cpu
     # already means all layers on CPU and ignores this.
     moe_cpu_layers: str | None = None
+    # --moe-layer-profile: speedprobe/layercalib.py JSON; --moe-cpu-layers auto (estimate path) pins its pin_order
+    # layers (most slot-cache misses per step first) within the pin budget instead of the head+tail guess
+    moe_layer_profile: str | None = None
     # Hybrid MoE backend (--moe-strategy hybrid): max experts fetched over PCIe per
     # (layer, decode step); the rest of that step's misses are computed on the CPU.
     # -1 (default) = auto: fetch the benched pcie_bw/cpu_bw fraction of each step's
@@ -92,6 +95,10 @@ class EngineConfig:
     # (layer, step) and sizes the staging (that many rows of the widest expert, per bank).
     moe_locked_fetch: float = -1.0
     moe_locked_max_fetch: int = 8
+    # 2026-11-23 (win-rocm fork): the `ft bench bw` profile file this engine reads for every auto split (fetch shares, pin
+    # share), instead of the newest one in the cache. A card that names one keeps its fetch behavior when the cache's
+    # profile is re-benched. Same as FREETOKEN_BENCHBW_PATH, as a serve flag so a card's args can carry it.
+    moe_bench_profile: str | None = None
     cuda_graph_bs: List[int] | None = None
     cuda_graph_max_bs: int | None = None
     page_size: int = 1

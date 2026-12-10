@@ -35,9 +35,11 @@ def _pin(msg: str) -> str | None:
 RULES: list[tuple[str, object]] = [
     (r"expert banks need .* pin budget|banks .* exceed the pin budget", _pin),
     (r"several MoE slot pools.*--moe-cpu-layers",
-     "The pin budget is smaller than the expert banks, so layers were locked to the CPU, and this slot-pool setup (per-layer "
-     "expert cache) can't combine with that. Try: raise FREETOKEN_PIN_BUDGET_GB above the bank size so nothing is locked, "
-     "or pass --moe-locked-fetch 0, or switch --moe-cache-scope to global."),
+     "Some MoE layers are locked to the CPU, and this model needs several expert slot pools (its experts come in more than "
+     "one quant layout, or --moe-cache-scope is per-layer), which only works when locked layers fetch to the GPU. "
+     "Try: drop --moe-locked-fetch 0 (use auto or a share above 0) with --moe-strategy hybrid, or raise "
+     "FREETOKEN_PIN_BUDGET_GB above the bank size so nothing is locked, or switch --moe-cache-scope to global (helps only "
+     "for the per-layer case)."),
     (r"cache budget too small|not enough memory for kv cache|Not enough memory for KV cache",
      f"The GPU has no room left for the KV cache after weights and the expert cache. Try, in order: {_KV}; "
      "then a smaller --moe-cache-size; then raise --memory-ratio only if free VRAM allows; "

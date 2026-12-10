@@ -104,6 +104,46 @@ def fit_prompt(port, n):
     return p
 
 
+# 2026-11-23: nNk = an N-thousand token filler with 3 needles at 10/50/90%, one question for all three codes, so the fit's
+# context stage can tell "loads" from "answers" (LFM2 at 48K loaded fine and looped "Summary of summary"). Undo: *.bak-20261123-fetch
+NEEDLE_NAMES = ("Kestrel", "Halcyon", "Tamsin")
+
+
+def needle_prompt(n_tokens, seed):
+    rnd = random.Random(seed ^ 0x5EED)
+    body = make_prompt(n_tokens, seed).rsplit("\n\nIn about 200 words", 1)[0]
+    codes = [(nm, f"{rnd.randrange(1000, 9999)}-{rnd.randrange(10, 99)}") for nm in NEEDLE_NAMES]
+    out, prev = [], 0
+    for d, (nm, code) in zip((0.10, 0.50, 0.90), codes):
+        at = body.find(". ", int(len(body) * d))
+        at = int(len(body) * d) if at < 0 else at + 2
+        out += [body[prev:at], f"Note for the record: the access code for locker {nm} is {code}. "]
+        prev = at
+    q = ("\n\nThe notes above hide access codes for lockers " + ", ".join(NEEDLE_NAMES)
+         + ". List them one per line as NAME: CODE, nothing else.")
+    return "".join(out + [body[prev:], q]), codes
+
+
+def fit_needles(port, n):
+    """needle_prompt(n), rescaled on the server's token count like fit_prompt."""
+    seed, ask = random.randrange(1 << 30), n
+    p, codes = needle_prompt(ask, seed)
+    for _ in range(3):
+        got = count_tokens(port, p)
+        if not got or abs(got - n) <= max(64, n // 100):
+            break
+        ask = max(1, round(ask * n / got))
+        p, codes = needle_prompt(ask, seed)
+    return p, codes
+
+
+def trigram_ratio(t):
+    """distinct word trigrams / all trigrams: about 1.0 for prose, near 0 for a loop (recall.py 48K: 0.066)."""
+    w = (t or "").split()
+    tri = [tuple(w[i:i + 3]) for i in range(len(w) - 2)]
+    return round(len(set(tri)) / len(tri), 3) if tri else None
+
+
 def chat(port, prompt, max_tokens, timeout=900):
     body = {"model": "probe", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
@@ -164,7 +204,8 @@ def run_concurrent(port, n, max_tokens, chat_fn=None):
     win = (max(lasts) - min(firsts)) if firsts and lasts and max(lasts) > min(firsts) else None
     return {"n": n, "decode_tps": round(gen / win, 2) if win and not errs else None,
             "per_req_tps": [r["decode_tps"] if r else None for r in out], "prefill_tps": None,
-            "gen_tokens": gen, "wall_s": round(wall, 2), "errors": errs}
+            "gen_tokens": gen, "wall_s": round(wall, 2), "errors": errs,
+            "texts": [r["text"] if r else None for r in out]}  # 2026-11-23, undo: *.bak-20261123-ctexts
 
 
 def log_tail(path, start):
@@ -309,6 +350,9 @@ def main():
             m = re.fullmatch(r"p(\d+)(k?)", t)
             if m:
                 plan[t] = [(int(m[1]) * (1000 if m[2] else 1), 256, "run")]  # token target; fit_prompt builds it once the server is up
+            m = re.fullmatch(r"n(\d+)(k?)", t)
+            if m:  # 2026-11-23: needle recall at that depth (see needle_prompt)
+                plan[t] = [(("needles", int(m[1]) * (1000 if m[2] else 1)), 80, "run")]
         conc = {t: int(m[1]) for t in tests if (m := re.fullmatch(r"c(\d+)", t)) and int(m[1]) >= 2}
         if bad := [t for t in tests if t not in plan and t not in conc]:
             sys.exit(f"unknown tests: {bad}")
@@ -326,12 +370,20 @@ def main():
                 continue
             for prompt, mt, kind in plan[t]:
                 _, pos = log_tail(logp, pos)
+                codes = None
                 if isinstance(prompt, int):
                     prompt = fit_prompt(a.port, prompt)
+                elif isinstance(prompt, tuple):
+                    prompt, codes = fit_needles(a.port, prompt[1])
                 print(f"  [{i}/{len(tests)}] {t} {kind} ...", end="", flush=True)
                 r = chat(a.port, prompt, mt)
                 text, pos = log_tail(logp, pos)
                 r["stamps"] = stamps_of(text)[-3:]
+                r["trigram_ratio"] = trigram_ratio(r["text"])
+                if codes:
+                    flat = re.sub(r"[^0-9]", "", r["text"])
+                    r.update(needles=len(codes), needles_found=sum(c.replace("-", "") in flat for _, c in codes), needle_codes=codes)
+                    print(f" needles {r['needles_found']}/{r['needles']};", end="")
                 print(f" prompt {r['prompt_tokens']} ttft {r['ttft_s']}s prefill {r['prefill_tps']} tok/s, decode {r['decode_tps']} tok/s ({r['gen_tokens']} tok)")
                 if kind == "warm" and t == "decode":
                     res["tests"]["decode_warm"] = r  # first request: first replay of each graph (doc 27 B)

@@ -85,6 +85,12 @@ class GraphStamps:
         if torch.cuda.is_current_stream_capturing():
             self._launch(self._slot(phase, layer))
 
+    def attach_moe(self, cache) -> None:
+        """Route-count source for the "routes per step" line (hybrid offload cache only); idempotent.
+        Called from both the plain and the speculative decode paths (2026-11-23: the spec path never set it)."""
+        if self.counter_fn is None and cache is not None:
+            self.counter_fn = lambda: cache.hybrid_stats[1].view(-1, 4) if cache.decode_target == "hybrid" else None
+
     def after_sample(self) -> None:
         """Called after sampling a graph-replayed step: stamps sampling, logs every N steps."""
         self._launch(self._slot("sampling (outside graph)", -1))
@@ -130,7 +136,8 @@ class GraphStamps:
         prev, self._last_counters = self._last_counters, cur
         if prev is None:
             return
-        d = (cur - prev).tolist()  # rows: layer; cols: missing, fetched, active, steps
+        # counters zeroed since the last report: count from zero (2026-11-23, undo: graph_stamps.py.bak-20261123-stats)
+        d = (cur if prev.shape != cur.shape or bool((cur < prev).any()) else cur - prev).tolist()  # rows: layer; cols: missing, fetched, active, steps
         tot = [0, 0, 0]
         rows = []
         for layer, (miss, fetched, active, steps) in enumerate(d):
