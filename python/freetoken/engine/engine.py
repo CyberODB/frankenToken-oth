@@ -33,6 +33,7 @@ from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_fa
 
 from .config import EngineConfig
 from .decode_prof import decode_profiler
+from freetoken.prefill_prof import prefill_profiler
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
 from .sample import BatchSamplingArgs, Sampler
 from freetoken.kernel import graph_stamps
@@ -1523,7 +1524,7 @@ class Engine:
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
-        with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
+        with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph), prefill_profiler.forward(batch):
             logits = decode_profiler.step(batch, lambda: self.graph_runner.replay(batch) if use_graph else self.model.forward())
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator

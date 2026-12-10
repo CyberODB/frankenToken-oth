@@ -1397,8 +1397,11 @@ class OffloadMoeCache:
                 )
             # the only copy a non-pinned layer ever needs is the non-overlap prefill materialize, which schedules the whole layer into staging buffer 0 with position == expert id -- a plain synchronous pageable H2D copy
             # never CUDA-graph captured: prefill is not captured, and decode of an unpinned layer routes to the CPU executor or, locked_hybrid, to the staged fetch above
-            for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
-                view.copy_(per_layer[layer_id])
+            from freetoken.prefill_prof import prefill_profiler
+
+            with prefill_profiler.section("pageable_copy", sum(b[0][layer_id].nbytes for b in self.banks) if prefill_profiler.on else 0):
+                for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
+                    view.copy_(per_layer[layer_id])
             return
         # materialize stages rows of staging buffer 0; ensure stages slots local to the layer's pool
         whole = self._pending_whole_layer

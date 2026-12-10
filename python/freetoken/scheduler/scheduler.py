@@ -36,6 +36,7 @@ from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .mm import cut_image_spans, plan_mm_batch
 from .prefill import ChunkedReq, PrefillManager
+from freetoken import prefill_prof
 from .status import SchedulerStatusReporter
 from .table import TableManager
 
@@ -239,6 +240,8 @@ class Scheduler(SchedulerIOMixin):
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
+        # [prefill-prof] (measurement, 2026-12-06): lap this iteration when the flag is on and it touches a prefill
+        laps = prefill_prof.Laps() if prefill_prof.enabled() else None
 
         # Execute a queued cache rebuild once the scheduler is fully idle (the safe point):
         # no last batch to process, no pending prefill, no running decode. finished_reqs is
@@ -248,6 +251,8 @@ class Scheduler(SchedulerIOMixin):
         ):
             self._execute_pending_rebuild()
         self._check_pending_flush()
+        if laps is not None:
+            laps.lap("pending", sync=False)
 
         # Order this iteration's host->device token_pool copies (issued on ``self.stream``
         # during scheduling) after the previous batch's sampled-token writes (issued on the
@@ -257,6 +262,13 @@ class Scheduler(SchedulerIOMixin):
         # placeholder, which the multimodal merge then rejects).
         self.stream.wait_stream(self.engine.stream)
         forward_input = self._schedule_next_batch()
+        if laps is not None and not (
+            (forward_input is not None and forward_input.batch.is_prefill)
+            or (last_data is not None and last_data[0].batch.is_prefill)
+        ):
+            laps = None
+        if laps is not None:
+            laps.lap("schedule+prepare")
         ongoing_data = None
         if forward_input is not None:
             with self.engine_stream_ctx:  # run the batch in the engine's stream
@@ -265,7 +277,11 @@ class Scheduler(SchedulerIOMixin):
                 # cross-stream wait and before the forward reads the live slot (program order
                 # vs the prior batch's snapshot writes). Doing this on self.stream would race.
                 self._restore_linear_states(forward_input.batch)
+                if laps is not None:
+                    laps.lap("restore_linear")
                 ongoing_data = (forward_input, self._forward(forward_input))
+                if laps is not None:
+                    laps.lap("forward")
 
         # The drain issues GPU-visible writes to state the batch just launched still reads: the
         # page-table re-point and, for the paged-SWA pools, the full->swa (DSV4: full->window)
@@ -275,6 +291,10 @@ class Scheduler(SchedulerIOMixin):
         self.stream.wait_stream(self.engine.stream)
         self._process_last_data(last_data)
         self._flush_abort_acks()
+        if laps is not None:
+            laps.lap("process_last")
+            fi = forward_input.batch if forward_input is not None else None
+            laps.log(f"loop (this: {'prefill' if fi is not None and fi.is_prefill else 'decode' if fi is not None else 'none'}, last: {'prefill' if last_data is not None and last_data[0].batch.is_prefill else 'other'})")
         return ongoing_data
 
     def normal_loop(self) -> None:
@@ -951,6 +971,7 @@ class Scheduler(SchedulerIOMixin):
         if self.spec is not None and batch.is_decode:
             batch.phase, batch.rows_per_req = "verify", self.config.decode_rows_per_req
         self.engine.graph_runner.pad_batch(batch)
+        pl = prefill_prof.Laps() if batch.is_prefill and prefill_prof.enabled() else None  # [prefill-prof] measurement
         if not batch.is_prefill:
             # Free each decoding request's now-out-of-window SWA slots BEFORE the alloc below,
             # so they can back the new token -- this is what bounds the per-request swa
@@ -965,6 +986,8 @@ class Scheduler(SchedulerIOMixin):
             self.cache_manager.free_swa_out_of_window_extend(batch.reqs)
         # before the widening below, so the penalty check reads each request's real remain_len
         sample_args = self.engine.sampler.prepare(batch)
+        if pl is not None:
+            pl.lap("swa_free+sampler")
         # widened after the window free above, whose threshold reads device_len
         if batch.phase == "verify":
             for req in batch.reqs:
@@ -972,6 +995,8 @@ class Scheduler(SchedulerIOMixin):
         # Polymorphic page allocation: DSV4 allocates window pages + cmp/idx blocks into its
         # slot maps; the generic manager allocates KV pages into the page table.
         self.cache_manager.allocate_paged(batch.reqs)
+        if pl is not None:
+            pl.lap("allocate_paged")
         if batch.phase == "verify":
             # the drafts run on the GPU while the host builds this batch's metadata below
             self.spec.propose_into(batch.reqs, self.token_pool)
@@ -983,13 +1008,20 @@ class Scheduler(SchedulerIOMixin):
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = None if batch.phase == "verify" else _make_write_tuple(batch, self.device)
         batch.out_loc = self.engine.page_table[input_mapping]
+        if pl is not None:
+            pl.lap("positions+mappings")
         if self.engine.linear_backend is not None:
             self.engine.linear_backend.prepare_metadata(batch)
+        if pl is not None:
+            pl.lap("linear_meta")
         if not batch.is_prefill:
             # This batch's padded per-row page-table rows. Backends that snapshot the table for
             # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
             batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
         self.engine.attn_backend.prepare_metadata(batch)
+        if pl is not None:
+            pl.lap("attn_meta")
+            pl.log(f"prepare {sum(r.extend_len for r in batch.reqs)} tok")
         return ForwardInput(
             batch=batch,
             sample_args=sample_args,

@@ -29,6 +29,7 @@ from .hc import GatedResidual
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
+from freetoken.prefill_prof import prefill_profiler
 from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMixin
 
 if TYPE_CHECKING:
@@ -84,12 +85,16 @@ class Qwen4ExpDecoderLayer(BaseOP):
         if features is not None:
             features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
-            block_output = self.linear_attn.forward(block_input)
+            with prefill_profiler.section("linear_attn"):
+                block_output = self.linear_attn.forward(block_input)
         else:
-            block_output = self.self_attn.forward(block_input, batch)
+            with prefill_profiler.section("full_attn"):
+                block_output = self.self_attn.forward(block_input, batch)
         hidden = self.attn_hyper_connection.combine(hidden, block_output, inject)
         block_input, inject = self.mlp_hyper_connection.mix(hidden)
-        return self.mlp_hyper_connection.combine(hidden, self.mlp.forward(block_input), inject)
+        with prefill_profiler.section("moe"):
+            mlp_out = self.mlp.forward(block_input)
+        return self.mlp_hyper_connection.combine(hidden, mlp_out, inject)
 
 
 class Qwen4ExpModel(BaseOP):

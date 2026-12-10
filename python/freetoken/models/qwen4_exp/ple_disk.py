@@ -326,7 +326,13 @@ class DiskRowTable:
     @contextmanager
     def forward_host_ctx(self, batch: Batch, use_graph: bool):
         """Around one dispatch: stage on enter, finish the fill+signal on exit."""
+        from freetoken import prefill_prof
+
+        laps = prefill_prof.Laps() if not batch.is_decode and prefill_prof.enabled() else None  # measurement, 2026-12-06
         deferred = self.host_fill_batch(batch, use_graph)
+        if laps is not None:
+            laps.lap("ple_disk_fill", sync=False)
+            laps.log(f"ple {sum(r.extend_len for r in batch.reqs)} tok")
         if self._worker is not None:
             try:
                 yield
