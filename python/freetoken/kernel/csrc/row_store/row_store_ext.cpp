@@ -311,9 +311,17 @@ class TableFile {
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), n);
     // share like POSIX: a reader must not block others rewriting or deleting the file
     constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    // NO_BUFFERING = O_DIRECT: needs sector-aligned offset/length/buffer, which the 4 KiB spans give
-    h_ = CreateFileW(wpath.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING,
-                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    // NO_BUFFERING = O_DIRECT: needs sector-aligned offset/length/buffer, which the 4 KiB spans give.
+    // 2026-12-10: OFF by default on Windows. The engine keeps the GGUF memory-mapped (gguf.GGUFReader
+    // np.memmap behind functools.cache), and while ANY process maps the file NTFS serializes every
+    // non-cached read: 16 readers = 1 reader, ~4,000 rows/s, disk queue length 1. Buffered reads with
+    // FILE_FLAG_RANDOM_ACCESS are unaffected: ~30,000 rows/s at 16 readers on a SATA SSD
+    // (speedprobe/octave-drivers/win_direct_iops.py MMAP=1, ple_read_bench.py). FREETOKEN_ROW_STORE_DIRECT=1
+    // restores NO_BUFFERING.
+    const char *want_direct = std::getenv("FREETOKEN_ROW_STORE_DIRECT");
+    if (want_direct != nullptr && want_direct[0] == '1')
+      h_ = CreateFileW(wpath.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
     direct_ = h_ != INVALID_HANDLE_VALUE;
     if (!direct_)
       h_ = CreateFileW(wpath.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING,
