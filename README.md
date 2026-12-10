@@ -1,10 +1,8 @@
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/freetoken-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/freetoken-logo-light.svg">
-    <img alt="FreeToken" src="https://raw.githubusercontent.com/FlashML-org/FreeToken/main/assets/freetoken-logo.svg" width=65%>
-  </picture>
-</div>
+# FrankenToken
+
+**FrankenToken is a Windows + AMD ROCm port of [FreeToken](https://github.com/FlashML-org/FreeToken).**
+It is not an official FreeToken project. The Python package and the `ft` command keep their upstream names,
+so upstream releases can still be merged in.
 
 > [!NOTE]
 > **This branch (`win-rocm-024`): Windows + AMD ROCm test build on [FreeToken](https://github.com/FlashML-org/FreeToken) v0.2.4.**
