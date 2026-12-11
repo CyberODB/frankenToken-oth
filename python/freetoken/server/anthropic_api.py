@@ -47,6 +47,7 @@ from .generation import (
     count_prompt_tokens,
     generate_events,
     generate_full,
+    run_cancellable,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -137,7 +138,9 @@ async def handle_anthropic_messages(
         return StreamingResponse(events, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/messages")
+        result = await run_cancellable(
+            generate_full(uid, spec, state, source="/v1/messages"), state, request, uid
+        )
     except GenerationError as exc:
         if exc.server_fault:
             return _anthropic_error_response(500, "api_error", str(exc))

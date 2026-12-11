@@ -72,6 +72,7 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    run_cancellable,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -189,7 +190,9 @@ async def handle_responses(
         return StreamingResponse(events, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/responses")
+        result = await run_cancellable(
+            generate_full(uid, spec, state, source="/v1/responses"), state, request, uid
+        )
     except GenerationError as exc:
         return _error_response(400, str(exc), exc.code)
     response = build_responses_response(

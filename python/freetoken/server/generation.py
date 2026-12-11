@@ -651,6 +651,46 @@ async def generate_events(
         )
 
 
+async def disconnect_watch(
+    request: Any, uid: int, target: "asyncio.Future", hit: list | None = None,
+    interval_s: float = 0.5,
+) -> None:
+    """Cancel `target` once the client is gone, checking on a timer rather than only when a
+    chunk goes out: during prefill or a non-stream request nothing is sent, so a cancel used to
+    go unnoticed and the request ran to the end with the next one queued behind it (2026-12-11)."""
+    try:
+        while not target.done():
+            await asyncio.sleep(interval_s)
+            if not target.done() and await request.is_disconnected():
+                if hit is not None:
+                    hit.append(True)
+                target.cancel()
+                return
+    except asyncio.CancelledError:
+        pass
+
+
+async def run_cancellable(coro: Any, state: Any, request: Any, uid: int) -> Any:
+    """Await a non-stream generation; if the client drops, abort it in the engine and raise
+    GenerationError("client disconnected"). Plain await when there is no request or no abort."""
+    task = asyncio.ensure_future(coro)
+    abort = getattr(state, "abort_user", None)
+    if request is None or abort is None:
+        return await task
+    hit: list = []
+    watch = asyncio.create_task(disconnect_watch(request, uid, task, hit))
+    try:
+        return await task
+    except asyncio.CancelledError:
+        task.cancel()
+        asyncio.create_task(abort(uid))
+        if hit:
+            raise GenerationError("client disconnected", code="client_disconnected") from None
+        raise
+    finally:
+        watch.cancel()
+
+
 async def generate_full(
     uid: int, spec: GenSpec, state: Any, *, source: str | None = None
 ) -> GenResult:

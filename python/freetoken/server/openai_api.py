@@ -36,6 +36,7 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    run_cancellable,
     prerender_error,
     render_messages,
     resolve_sampling,
@@ -245,7 +246,9 @@ async def handle_chat_completion(
         return StreamingResponse(chunks, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/chat/completions")
+        result = await run_cancellable(
+            generate_full(uid, spec, state, source="/v1/chat/completions"), state, request, uid
+        )
     except GenerationError as exc:
         return _reply_error_response(str(exc), exc.code)
     message: dict[str, Any] = {"role": "assistant", "content": result.content}
