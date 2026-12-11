@@ -185,16 +185,23 @@ class _EmbeddingParams(BaseOP):
 
 
 class VisionConv3dPatchEmbed(BaseOP):
-    """Kept as a real Conv3d (kernel == stride): an equivalent unfolded matmul rounds differently."""
+    """Conv3d with kernel == stride, run as the equivalent matmul (weight stays conv-shaped for checkpoint loading).
+
+    2026-12-11 (qwen4-compat, ROCm Windows): the first F.conv3d in a process cost 11-20 s (MIOpen; its own find/solve
+    steps were each under ~20 ms), which was most of the 21 s encoder warmup. The matmul's first call took 1.25 s, it
+    was as fast or faster at 4-16384 patches, and closer to an fp64 reference (mean abs error 8.8e-4 vs 1.18e-3).
+    It does round differently from conv3d, so bit-exact parity with an HF conv3d reference no longer holds.
+    Used by every Qwen VL model in this tree. Undo: git checkout this file.
+    """
 
     def __init__(self, vc: VisionConfig):
         self._shape = (vc.in_channels, vc.temporal_patch_size, vc.patch_size, vc.patch_size)
         self.proj = _Conv3dParams(vc.hidden_size, self._shape)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        x = pixel_values.view(-1, *self._shape).to(self.proj.weight.dtype)
-        out = F.conv3d(x, self.proj.weight, self.proj.bias, stride=self._shape[1:])
-        return out.view(x.shape[0], -1)
+        w = self.proj.weight
+        x = pixel_values.reshape(-1, w[0].numel()).to(w.dtype)
+        return F.linear(x, w.reshape(w.shape[0], -1), self.proj.bias)
 
 
 class VisionPatchMerger(BaseOP):

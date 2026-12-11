@@ -11,7 +11,16 @@ if defined FT_EXTRA_PYTHONPATH set "PYTHONPATH=%FT_EXTRA_PYTHONPATH%;%SRC%\pytho
 set "FREETOKEN_ROCM_ARCH=gfx1201"
 set "CPATH=%REPO%\.venv\Lib\site-packages\_rocm_sdk_devel\include"
 set "ROCM=%REPO%\.venv\Lib\site-packages\_rocm_sdk_core"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>&1
+rem 2026-12-11: vcvarsall costs ~5 s a start (measured), so its variables are cached in .vcvars-x64.cmd (scripts\vcvars-cache.py).
+rem The cache is rebuilt when missing or when the cl.exe it names is gone; vcvarsall itself runs only if that fails. Undo: git checkout bin/ft.cmd.
+set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
+set "VCCACHE=%SRC%\.vcvars-x64.cmd"
+if not exist "%VCCACHE%" "%REPO%\.venv\Scripts\python.exe" "%SRC%\scripts\vcvars-cache.py" "%VCCACHE%" "%VCVARS%" >nul 2>&1
+if exist "%VCCACHE%" call "%VCCACHE%"
+if defined VCToolsInstallDir if exist "%VCToolsInstallDir%bin\Hostx64\x64\cl.exe" goto :vcdone
+if exist "%VCCACHE%" del "%VCCACHE%"
+call "%VCVARS%" x64 >nul 2>&1
+:vcdone
 set "HIP_PATH=%ROCM%"
 set "ROCM_HOME=%ROCM%"
 set "ROCM_PATH=%ROCM%"
