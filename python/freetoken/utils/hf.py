@@ -149,6 +149,10 @@ def load_generation_sampling(model_path: str) -> dict[str, Any]:
             out["top_k"] = int(v)
         if (v := meta.get("general.sampling.top_p")) is not None:
             out["top_p"] = float(v)
+        if meta.get("tokenizer.ggml.pre") == "qwen4":
+            # GGUF metadata holds only Qwen4's thinking-mode sampling; its model card (Qwen/Qwen4-35B-A3B,
+            # 2026-12) recommends these for non-thinking requests. Unset request fields take them when thinking is off.
+            out["non_thinking"] = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
         return out
 
     try:

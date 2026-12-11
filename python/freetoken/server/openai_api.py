@@ -72,6 +72,11 @@ def chat_request_to_genspec(
     thinking_type = _thinking_type(req)
     if req.reasoning_effort or thinking_type:
         ctk = effort_toggle_kwargs(req.reasoning_effort, ctk, thinking_type=thinking_type)
+    model_sampling = non_thinking_sampling(model_sampling, ctk)
+    presence_penalty = (
+        req.presence_penalty if "presence_penalty" in req.model_fields_set
+        else model_sampling.get("presence_penalty", req.presence_penalty)
+    )
     return GenSpec(
         messages=render_messages([m.model_dump(exclude_none=True) for m in req.messages]),
         sampling_params=resolve_sampling(
@@ -83,7 +88,7 @@ def chat_request_to_genspec(
             model_sampling=model_sampling,
             stop=req.stop,
             default_max_tokens=default_max_tokens,
-            presence_penalty=req.presence_penalty,
+            presence_penalty=presence_penalty,
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
         ),
@@ -91,6 +96,20 @@ def chat_request_to_genspec(
         template_tools=_tools_for_template(req),
         parser_tools=(_all_tool_dicts(req.tools) if _should_parse_tools(req) else None),
     )
+
+
+def non_thinking_sampling(model_sampling: dict[str, Any], ctk: dict[str, Any] | None) -> dict[str, Any]:
+    """The model's defaults, with its non-thinking set (if it has one) on top when the request turns thinking off."""
+    extra = model_sampling.get("non_thinking")
+    if not extra or not ctk:
+        return model_sampling
+    effort = ctk.get("reasoning_effort")
+    off = (
+        ctk.get("enable_thinking") is False
+        or ctk.get("thinking") is False
+        or (isinstance(effort, str) and effort.strip().lower() in ("off", "none"))
+    )
+    return {**model_sampling, **extra} if off else model_sampling
 
 
 def _all_tool_dicts(tools) -> list[dict[str, Any]]:
