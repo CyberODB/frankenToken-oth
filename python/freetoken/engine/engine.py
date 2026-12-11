@@ -6,6 +6,7 @@ import errno
 import gc
 import math
 import os
+import time
 from datetime import timedelta
 from typing import Any, Dict, Iterable, NamedTuple, Tuple
 
@@ -840,10 +841,14 @@ class Engine:
 
     @torch.inference_mode()
     def _warmup_encoders(self) -> None:
-        for item in self.mm_processor.dummy_items(self.dtype, self.device):
+        t0 = time.perf_counter()
+        items = list(self.mm_processor.dummy_items(self.dtype, self.device))
+        t1 = time.perf_counter()
+        for item in items:
             if item.modality in self.config.served_modalities:
                 self.model.encode(item)
         torch.cuda.synchronize(self.device)
+        logger.info_rank0(f"Encoder warmup: dummy items {t1 - t0:.2f}s, encode {time.perf_counter() - t1:.2f}s")
 
     @torch.inference_mode()
     def _run_mm_encoder(self, batch: Batch) -> None:

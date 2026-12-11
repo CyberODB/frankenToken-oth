@@ -47,19 +47,24 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 def _sdpa(q, k, v):
     # patched: ROCm/Windows: flash and mem-efficient (AOTriton) leave the next kernel failing with
-    # hipErrorInvalidValue, so use math only; it holds an S x S score matrix per head, so run a few
-    # heads at a time (16 heads at 8192 tokens peaked at 9.5 GiB in one call)
+    # hipErrorInvalidValue, so attention is written out here; it holds an S x S score matrix per head,
+    # so run a few heads at a time (16 heads at 8192 tokens peaked at 9.5 GiB in one call).
+    # Not SDPA's MATH backend: it upcasts to fp32 GEMMs, and hipBLASLt's first fp32 batched GEMM in a
+    # process costs ~4.3 s (2.5 s + 1.8 s, the two layouts), all of it in the engine's vision warmup.
+    # bf16 GEMMs with fp32 scores (bf16 products are exact in fp32) take 0.76 s on first call; error vs
+    # fp64 on a 4x300x72 probe: mean 1.7e-4 / max 2.2e-3, MATH 1.05e-4 / 1.95e-3 (p is rounded to bf16).
     if torch.version.hip:
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-
-        with sdpa_kernel([SDPBackend.MATH]):
-            return torch.cat(
-                [
-                    F.scaled_dot_product_attention(qh, kh, vh)
-                    for qh, kh, vh in zip(q.split(4, dim=1), k.split(4, dim=1), v.split(4, dim=1))
-                ],
-                dim=1,
-            )
+        b, h, s, d = q.shape
+        scale = d**-0.5
+        outs = []
+        for qh, kh, vh in zip(q.split(4, dim=1), k.split(4, dim=1), v.split(4, dim=1)):
+            n = qh.shape[1]
+            qh, kh, vh = (t.reshape(b * n, s, d) for t in (qh, kh, vh))
+            scores = torch.bmm(qh, kh.transpose(1, 2), out_dtype=torch.float32).mul_(scale)
+            p = torch.softmax(scores, dim=-1).to(q.dtype)
+            del scores
+            outs.append(torch.bmm(p, vh).reshape(b, n, s, d))
+        return torch.cat(outs, dim=1)
     return F.scaled_dot_product_attention(q, k, v)
 
 
