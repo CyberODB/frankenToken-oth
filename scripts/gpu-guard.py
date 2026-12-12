@@ -25,6 +25,11 @@ Rules:
     with FT_GUARD_STRIKES (2) crashes inside FT_GUARD_STRIKE_HOURS (24) --check refuses it until
     --force or --clear, so someone looks before a third load. FT_GUARD_STRIKES=1 = the old
     refuse-after-one rule. A clean restart is not blamed.
+  * Load grace (--watch only, 2026-12-11, user: too many kills while a model loads): while the daemon's engine pid
+    has never answered /health "ok" (and for FT_GUARD_LOAD_SETTLE_S (15) after it first does), both RAM rules (hard
+    floor and paging) are off; VRAM and commit floors stay armed. Capped at FT_GUARD_LOAD_GRACE_S (300) of engine
+    uptime; 0 = off. Once a pid has been ok it is steady until the pid changes; daemon unreachable = steady.
+    Samples and kills journal phase=load|steady.
 Every kill also prints a plain-language "WHY / WHAT TO TRY" line, journals it as `tip`, and writes last-stop.txt in $FT_GUARD_DIR.
 Journal and killer list: $FT_GUARD_DIR (default %LOCALAPPDATA%\\freetoken-gpu-guard).
 Profiles (--profile or env FT_GUARD_PROFILE, default "debug"; explicit flags/env below still override a profile):
@@ -219,15 +224,70 @@ class Limits:
     def __init__(self, a):
         self.a, self.low = a, 0
 
-    def check(self, used, avail, cfree, pin=0.0):
+    def check(self, used, avail, cfree, pin=0.0, phase="steady"):
         a, free = self.a, self.a.total_gib - used / GIB
-        soft = a.soft_ram_gib and avail < a.soft_ram_gib and pin >= a.page_in  # low RAM AND thrashing, not just low
+        ram_on = phase != "load"  # 2026-12-11: a load pages and dips RAM on purpose; no recorded PC death had low RAM
+        soft = ram_on and a.soft_ram_gib and avail < a.soft_ram_gib and pin >= a.page_in  # low RAM AND thrashing
         why = (f"free VRAM {free:.2f} GiB under {a.min_free_gib}" if free < a.min_free_gib else
-               f"available RAM {avail:.2f} GiB under {a.min_ram_gib}" if avail < a.min_ram_gib else
+               f"available RAM {avail:.2f} GiB under {a.min_ram_gib}" if ram_on and avail < a.min_ram_gib else
                f"available RAM {avail:.2f} GiB under {a.soft_ram_gib} while paging in {pin:.0f} pages/s" if soft else
                f"free commit {cfree:.2f} GiB under {a.min_commit_gib}" if cfree < a.min_commit_gib else None)
         self.low = self.low + 1 if why else 0
         return why if self.low >= a.samples else None
+
+
+class LoadPhase:
+    """Is the daemon's engine still loading? Background poll (every `every` s, 1 s timeouts) of the daemon's
+    /engine/status and the engine's /health, so the 1 Hz sampler never waits on HTTP. Added 2026-12-11.
+
+    phase == "load" only while: the daemon answers, its engine pid has never answered /health "ok", and the
+    engine's uptime is under `cap` s; plus `settle` s after a pid's first "ok" (the engine trims its working set
+    right after ready and RAM comes back ~3 s later, journal 2026-12-11). A pid that was ever ok stays "steady"
+    until the pid changes, so a later thrash that slows /health can never switch the RAM floors off."""
+    def __init__(self, daemon="127.0.0.1:19000", cap=300.0, settle=15.0, every=2.0):
+        self.daemon, self.cap, self.settle, self.every = daemon, cap, settle, every
+        self.phase, self.pid, self.ok_pid, self.ok_at = "steady", None, None, 0.0
+
+    @staticmethod
+    def _get(hostport, path):
+        import urllib.request
+        with urllib.request.urlopen(f"http://{hostport}{path}", timeout=1) as r:
+            return json.loads(r.read() or b"{}")
+
+    def poll(self):
+        if self.cap <= 0:
+            return "steady"
+        try:
+            st = self._get(self.daemon, "/engine/status")
+        except Exception:
+            return "steady"  # daemon unreachable: judge strictly
+        pid = st.get("pid")
+        if not st.get("running") or not pid:
+            return "steady"
+        self.pid = pid
+        if pid == self.ok_pid:
+            return "load" if time.time() - self.ok_at < self.settle else "steady"
+        if float(st.get("uptimeS") or 0) >= self.cap:
+            return "steady"  # stuck or very slow load: normal rules again
+        try:
+            ok = self._get(f"127.0.0.1:{int(st.get('port'))}", "/health").get("status") == "ok"
+        except Exception:
+            ok = False  # port not listening yet = still loading (the cap above bounds this)
+        if ok:
+            self.ok_pid, self.ok_at = pid, time.time()
+        return "load"
+
+    def run(self):
+        while True:
+            try:
+                self.phase = self.poll()
+            except Exception:
+                self.phase = "steady"
+            time.sleep(self.every)
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+        return self
 
 
 def proc_list(match):
@@ -330,17 +390,17 @@ def note_stop(name, why, pids=None):
 _LAST_BREACH = 0.0
 
 
-def kill_ft(match, name, why):
+def kill_ft(match, name, why, **extra):
     hits = ft_gpu_pids(match)
     if not hits:  # 2026-11-14: a floor was breached but no FreeToken process holds VRAM: say so, don't claim a kill
         global _LAST_BREACH
         if time.time() - _LAST_BREACH >= 60:
             _LAST_BREACH = time.time()
-            jwrite(ev="breach", name=name, why=why, note="no FreeToken GPU process to stop")
+            jwrite(ev="breach", name=name, why=why, note="no FreeToken GPU process to stop", **extra)
             print(f"[gpu-guard] breach '{name}': {why}; no FreeToken GPU process to stop", flush=True)
         return False
     tip = kill_hint(why)
-    jwrite(ev="kill", name=name, why=why, pids=[h[0] for h in hits], **({"tip": tip} if tip else {}))
+    jwrite(ev="kill", name=name, why=why, pids=[h[0] for h in hits], **({"tip": tip} if tip else {}), **extra)
     print(f"[gpu-guard] KILL '{name}': {why}; pids {[h[0] for h in hits]}", flush=True)
     note_stop(name, why)
     for pid, _ in hits:
@@ -349,7 +409,7 @@ def kill_ft(match, name, why):
     return bool(hits)
 
 
-def jsample(name, a, lastw, used, avail, cfree, now, pin=0.0):
+def jsample(name, a, lastw, used, avail, cfree, now, pin=0.0, **extra):
     """Journal a sample when it moved, every 10 s, or near a floor (fsynced, survives a hard reset)."""
     used_g, free = used / GIB, a.total_gib - used / GIB
     near = free < a.min_free_gib + 1 or avail < max(a.min_ram_gib, a.soft_ram_gib) + 2 or cfree < a.min_commit_gib + 2
@@ -357,7 +417,7 @@ def jsample(name, a, lastw, used, avail, cfree, now, pin=0.0):
     moved_sh = abs(sh - (lastw[3] if len(lastw) > 3 else 0.0)) > 0.1
     if abs(used_g - lastw[0]) > 0.05 or abs(avail - lastw[2]) > 0.5 or now - lastw[1] >= 10 or near or moved_sh:
         jwrite(ev="vram", name=name, used_gib=round(used_g, 2), free_gib=round(free, 2),
-               ram_gib=round(avail, 2), commit_gib=round(cfree, 2), pagein=round(pin), shared_gib=round(sh, 2))
+               ram_gib=round(avail, 2), commit_gib=round(cfree, 2), pagein=round(pin), shared_gib=round(sh, 2), **extra)
         return (used_g, now, avail, sh)
     return lastw
 
@@ -399,8 +459,47 @@ def watch(name, a, grace=600, idle_exit=300):
     t0 = last_seen = last_check = time.time()
     lim = Limits(a)
     lastw = (0.0, 0.0, 0.0)  # (used_gib, time, ram_gib) of the last journal sample
-    for used, avail, cfree, pin in sample_stream():
+    lp = LoadPhase(os.environ.get("FT_GUARD_DAEMON", "127.0.0.1:19000"),
+                   float(os.environ.get("FT_GUARD_LOAD_GRACE_S", "300")),
+                   float(os.environ.get("FT_GUARD_LOAD_SETTLE_S", "15"))).start()
+    phase = "steady"
+    # 2026-12-11 (claude-code/claude-opus-5-5, user: "fix it"): the watcher quit at 09:03 when AI-Off killed its typeperf
+    # (AI-Off closes any typeperf reading "GPU Adapter Memory"), and the next daemon ran unguarded. Now: a dead sampler is
+    # restarted; "alive" also counts the daemon answering on FT_GUARD_DAEMON; and the newest watcher of a name wins
+    # (DIR/watcher-NAME.pid), so a relaunch never leaves two. Undo: gpu-guard.py.bak-20261211-loadgrace (also drops the load grace).
+    me, lockf, how = str(os.getpid()), os.path.join(DIR, f"watcher-{name}.pid"), "ok (FreeToken gone)"
+    try:
+        with open(lockf, "w") as f:
+            f.write(me)
+    except OSError:
+        pass
+
+    def alive():
+        n = ps("@(Get-CimInstance Win32_Process | ? { $_.CommandLine -match '%s' -and "
+               "$_.Name -match 'python' -and $_.CommandLine -notmatch 'gpu-guard' }).Count" % match)
+        if n not in ("", "0"):
+            return True
+        try:
+            LoadPhase._get(lp.daemon, "/engine/status")
+            return True
+        except Exception:
+            return False
+
+    def newer():
+        try:
+            with open(lockf) as f:
+                owner = f.read().strip()
+        except OSError:
+            return None
+        return owner if owner and owner != me else None
+
+    done = False
+    while not done:
+      for used, avail, cfree, pin in sample_stream():
         now = time.time()
+        if lp.phase != phase:  # 2026-12-11 load grace: a new phase starts its breach count from zero
+            jwrite(ev="phase", name=name, was=phase, now=lp.phase, engine_pid=lp.pid)
+            phase, lim.low = lp.phase, 0
         if now - last_ov >= 3:  # a bench or OpenFT asks for the strict profile through profile.override
             last_ov = now
             want = override_profile() or base_prof
@@ -408,20 +507,34 @@ def watch(name, a, grace=600, idle_exit=300):
                 old = a.profile; apply_profile(a, want); lim.low = 0
                 jwrite(ev="profile", name=name, was=old, now=want, floor_gib=a.min_free_gib,
                        ram_floor_gib=a.min_ram_gib, commit_floor_gib=a.min_commit_gib, samples=a.samples)
-        lastw = jsample(name, a, lastw, used, avail, cfree, now, pin)
-        why = lim.check(used, avail, cfree, pin)
+        lastw = jsample(name, a, lastw, used, avail, cfree, now, pin, phase=phase)
+        why = lim.check(used, avail, cfree, pin, phase)
         if why:
-            kill_ft(match, name, why)
+            kill_ft(match, name, why, phase=phase)
             lim.low = 0
-        if now - last_check >= 30:  # is any FreeToken python process still alive?
+        if now - last_check >= 30:  # is any FreeToken python process (or the daemon) still alive?
             last_check = now
-            n = ps("@(Get-CimInstance Win32_Process | ? { $_.CommandLine -match '%s' -and "
-                   "$_.Name -match 'python' -and $_.CommandLine -notmatch 'gpu-guard' }).Count" % match)
-            if n not in ("", "0"):
+            owner = newer()
+            if owner:
+                how, done = f"replaced by newer watcher pid {owner}", True
+                break
+            if alive():
                 last_seen = now
             elif now - t0 > grace and now - last_seen > idle_exit:
+                done = True
                 break
-    jwrite(ev="end", name=name, how="ok (FreeToken gone)")
+      else:  # the sampler ended on its own (typeperf killed): restart it unless everything is gone
+        now = time.time()
+        if newer():
+            how, done = f"replaced by newer watcher pid {newer()}", True
+        elif alive():
+            last_seen = now
+        elif now - t0 > grace and now - last_seen > idle_exit:
+            done = True
+        if not done:
+            jwrite(ev="sampler", name=name, note="typeperf ended; restarting it")
+            time.sleep(2)
+    jwrite(ev="end", name=name, how=how)
 
 
 def main():
