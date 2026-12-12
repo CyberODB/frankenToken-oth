@@ -440,6 +440,12 @@ class FrontendManager:
         self.stats.on_abort(uid)
         logger.warning("Aborting request for user %s", uid)
         await self.send_one(AbortMsg(uid=uid))
+        # A thinking-budget cut (generation._acks_with_think_budget) moved this request to a
+        # second uid; the client's disconnect handler only knows the first, so follow it.
+        forward = getattr(self, "think_forward", None)
+        nxt = forward.pop(uid, None) if forward else None
+        if nxt is not None:
+            await self.abort_user(nxt)
 
     def shutdown(self):
         self.send_tokenizer.stop()

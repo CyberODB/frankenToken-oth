@@ -714,6 +714,149 @@ async def generate_full(
         )
 
 
+class _AckView:
+    """An ack with some fields replaced (the original is not mutated)."""
+
+    def __init__(self, ack: Any, **over: Any) -> None:
+        self._ack = ack
+        self.__dict__.update(over)
+
+    def __getattr__(self, name: str) -> Any:
+        if self._ack is None:
+            return {"prompt_tokens_delta": 0, "completion_tokens_delta": 0, "cached_tokens": 0,
+                    "finished": False, "incremental_output": ""}.get(name)
+        return getattr(self._ack, name)
+
+
+def _has_image_parts(messages: list) -> bool:
+    """Any image in the conversation. Read-only: submit_generation's collect_image_refs has
+    already popped the refs, leaving bare {"type": "image"} parts (and a client's own
+    image_url parts may still be there when no adapter converted them)."""
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list) and any(
+            isinstance(p, dict) and p.get("type") in ("image", "image_url", "input_image")
+            for p in content
+        ):
+            return True
+    return False
+
+
+async def _acks_with_think_budget(
+    uid: int, spec: GenSpec, state: Any, reasoning_parser: ReasoningParser | None
+) -> AsyncIterator[Any]:
+    """``state.wait_for_ack(uid)``, plus the thinking budget (see think_budget.py): when the
+    reasoning breaks the budget, abort ``uid``, re-submit the raw prompt with the reasoning so
+    far and a forced ``</think>``, and go on with the new request's acks. Off unless the
+    FREETOKEN_THINK_* variables are set; never applied to image requests."""
+    import contextlib
+    import copy
+    import logging
+
+    from .think_budget import CLOSE_LINE, THINK_END, ThinkBudget, ThinkTracker
+
+    log = logging.getLogger(__name__)
+    budget = ThinkBudget.from_env() if reasoning_parser is not None else None
+    detector = getattr(reasoning_parser, "detector", None)
+    if (
+        budget is None
+        or not getattr(detector, "_in_reasoning", False)
+        or not isinstance(spec.messages, list)
+        or _has_image_parts(spec.messages)
+        or getattr(state, "frontend_tokenizer", None) is None
+    ):
+        async with contextlib.aclosing(state.wait_for_ack(uid)) as acks:
+            async for ack in acks:
+                yield ack
+        return
+
+    tracker: ThinkTracker | None = ThinkTracker(budget)
+    switch: tuple[str, str] | None = None  # (rendered prompt, kept reasoning) once a cut is made
+    async with contextlib.aclosing(state.wait_for_ack(uid)) as acks:
+        async for ack in acks:
+            text = getattr(ack, "incremental_output", "") or ""
+            if tracker is not None and (
+                getattr(ack, "error", None)
+                or ack.finished
+                or not getattr(detector, "_in_reasoning", False)
+                or any(t in tracker.raw[-16:] + text for t in ("</think>", "<tool_call>"))
+            ):
+                tracker = None  # thinking is over (or the request is): stop watching
+            if tracker is None:
+                yield ack
+                continue
+            prev_len = len(tracker.raw)
+            cut = tracker.feed(text, getattr(ack, "completion_tokens_delta", 0) or 0)
+            if cut is None:
+                yield ack
+                continue
+            try:
+                msg = TokenizeMsg(
+                    uid=0,
+                    text=spec.messages,
+                    sampling_params=SamplingParams(),
+                    chat_template_kwargs=spec.chat_template_kwargs,
+                    tools=spec.template_tools,
+                    inline_system_policy=spec.inline_system_policy,
+                )
+                manager = await asyncio.to_thread(state.frontend_tokenizer)
+                prompt = await asyncio.to_thread(manager.render_prompt, msg)
+            except Exception as exc:  # noqa: BLE001 -- never fail a request over the budget
+                log.warning("think budget: could not render uid %s (%s); not capping", uid, exc)
+                tracker = None
+                yield ack
+                continue
+            switch = (prompt, tracker.raw[:cut])
+            # Emit only this chunk's text before the cut (earlier text is already out).
+            yield _AckView(ack, incremental_output=text[: max(0, cut - prev_len)])
+            break
+    if switch is None:
+        return
+
+    prompt, kept = switch
+    used = tracker.tokens
+    await state.abort_user(uid)
+    sp = copy.copy(spec.sampling_params)
+    sp.max_tokens = max(16, int(sp.max_tokens) - used)
+    new_uid = state.new_user()
+    log.warning(
+        "think budget: uid %s cut after %s (%d tokens); continuing as uid %s",
+        uid, tracker.reason, used, new_uid,
+    )
+    await state.send_one(
+        TokenizeMsg(uid=new_uid, text=prompt + kept + CLOSE_LINE + THINK_END, sampling_params=sp)
+    )
+    forward = getattr(state, "think_forward", None)
+    if forward is None:
+        forward = {}
+        try:
+            state.think_forward = forward
+        except AttributeError:
+            pass
+    forward[uid] = new_uid  # abort_user(uid) from the disconnect handler now frees new_uid too
+    yield _AckView(None, incremental_output=CLOSE_LINE + THINK_END)
+    done = False
+    try:
+        async with contextlib.aclosing(state.wait_for_ack(new_uid)) as acks:
+            async for ack in acks:
+                if getattr(ack, "prompt_tokens_delta", 0):
+                    log.warning(
+                        "think budget: uid %s re-prefill %d tokens, %d cached",
+                        new_uid, ack.prompt_tokens_delta, getattr(ack, "cached_tokens", 0),
+                    )
+                # Set before the yield: the consumer stops at the terminal ack and never resumes us.
+                done = bool(ack.finished or getattr(ack, "error", None))
+                # The prompt was already counted once; count only the new completion.
+                yield _AckView(ack, prompt_tokens_delta=0, cached_tokens=0)
+                if done:
+                    break
+    finally:
+        # Normally abort_user(uid) follows `forward`; this covers a close that reaches us first.
+        still_forwarded = forward.pop(uid, None) is not None
+        if not done and still_forwarded:
+            asyncio.ensure_future(state.abort_user(new_uid))
+
+
 async def _generate_events_impl(
     uid: int, spec: GenSpec, state: Any, usage: GenUsage
 ) -> AsyncIterator[GenEvent]:
@@ -818,7 +961,7 @@ async def _generate_events_impl(
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
-    async for ack in state.wait_for_ack(uid):
+    async for ack in _acks_with_think_budget(uid, spec, state, reasoning_parser):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
         usage.prompt_tokens += ack.prompt_tokens_delta
