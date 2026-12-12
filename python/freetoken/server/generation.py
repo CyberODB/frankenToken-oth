@@ -817,7 +817,8 @@ async def _acks_with_think_budget(
     used = tracker.tokens
     await state.abort_user(uid)
     sp = copy.copy(spec.sampling_params)
-    sp.max_tokens = max(16, int(sp.max_tokens) - used)
+    if isinstance(getattr(sp, "max_tokens", None), int):  # always set by _resolve_sampling; guard anyway
+        sp.max_tokens = max(16, sp.max_tokens - used)
     new_uid = state.new_user()
     log.warning(
         "think budget: uid %s cut after %s (%d tokens); continuing as uid %s",
