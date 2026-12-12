@@ -229,3 +229,11 @@ def test_working_fixes_are_not_counted():
     assert tr.feed("Actually," + PAD, 1) is None  # first churn: 1 of 1 allowed
     cut = tr.feed("Wait," + PAD, 1)  # second churn breaks the cap
     assert cut == len(tr.raw) and tr.reconsiders == 2 and "3 working" in tr.reason
+
+
+def test_numbered_churn_still_counts():
+    """List numbers on the next lines are not working signs (live check 2026-12-12)."""
+    tr = ThinkTracker(ThinkBudget(max_reconsiders=2))
+    lines = "".join(f"{i}. Wait, maybe I should ask the user first instead.\n" for i in range(1, 8))
+    assert tr.feed(lines, 1) is not None
+    assert tr.working == 0 and tr.reconsiders == 3

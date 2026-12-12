@@ -44,6 +44,9 @@ RECONSIDER_RE = re.compile(
 # Rule A: a reconsider followed by any of these within WORKING_LOOKAHEAD characters is a working fix.
 WORKING_RE = re.compile(r"\d|[=(){}\[\]`×°±∓√]|\bmm\b|\.py\b|\breturns?\b")
 WORKING_LOOKAHEAD = 80
+# A list number at a line start ("9. Wait, ...") is not working: live check 2026-12-12 showed numbered
+# churn lines all passing as working fixes, because the next line's number fell in the window.
+LIST_NUMBER_RE = re.compile(r"(?m)^[ \t]*\d+[.)][ \t]")
 CLOSE_LINE ="\n\n[Stopped here. Your thinking was cut off from outside.]\n"
 THINK_END = "</think>\n\n"
 
@@ -100,7 +103,7 @@ class ThinkTracker:
                 if len(after) < WORKING_LOOKAHEAD:
                     break
                 self._scan_from = m.end()
-                if WORKING_RE.search(after):
+                if WORKING_RE.search(LIST_NUMBER_RE.sub("", after)):
                     self.working += 1
                     continue
                 self.reconsiders += 1
