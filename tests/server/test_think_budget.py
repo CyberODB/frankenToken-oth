@@ -89,7 +89,10 @@ def _texts(events):
     return reasoning, content, done[-1]
 
 
-LOOP = ["Plan A. ", "Actually, B. ", "Wait, C. ", "Actually, D. ", "Hmm, actually E."]
+# Rule A decides a reconsider only once the next 80 characters are in, so each step carries a
+# churn sentence of over 80 characters (no digits or code, so nothing in it is a working fix).
+PAD = " Let me reconsider whether this is really the right way to go about the whole thing here. "
+LOOP = ["Plan A." + PAD, "Actually, B." + PAD, "Wait, C." + PAD, "Actually, D." + PAD, "Hmm, actually E." + PAD]
 
 
 def test_off_by_default_is_passthrough(monkeypatch):
@@ -110,9 +113,10 @@ def test_reconsider_cap_forces_think_end(monkeypatch):
         43: [_ack(43, "Doing it now.", prompt=130), _ack(43, "", finished=True)],
     })
     reasoning, content, done = _texts(asyncio.run(_collect(st)))
-    kept = "Plan A. Actually, B. Wait, C."
-    # The third reconsider ("Actually, D.") is cut off; the close line is shown as reasoning.
-    assert reasoning == kept + " " + CLOSE_LINE
+    kept = "".join(LOOP[:4])
+    # The third reconsider ("Actually, D.") breaks the cap once its 80 characters are in; what was
+    # streamed is kept as is, so the client and the new prompt agree. Then the close line.
+    assert reasoning == kept + CLOSE_LINE
     assert content == "\n\nDoing it now."
     assert st.aborted == [42]
     (msg,) = st.sent
@@ -145,7 +149,7 @@ def test_token_budget(monkeypatch):
 def test_disconnect_after_switch_aborts_second_request(monkeypatch):
     monkeypatch.setenv("FREETOKEN_THINK_MAX_RECONSIDERS", "1")
     st = FakeState({
-        42: [_ack(42, "A. "), _ack(42, "Actually B. "), _ack(42, "Wait C. ")],
+        42: [_ack(42, "A." + PAD), _ack(42, "Actually B." + PAD), _ack(42, "Wait C." + PAD)],
         43: [_ack(43, "x"), _ack(43, "y"), _ack(43, "z", finished=True)],
     })
 
@@ -204,6 +208,24 @@ def test_tracker_counts_marker_split_across_chunks():
     tr = ThinkTracker(ThinkBudget(max_reconsiders=5))
     for chunk in ["Done.\nAct", "ually, no", ". It is actually fine. ", "Wait", "ing room. Wait,"]:
         tr.feed(chunk, 1)
+    assert tr.reconsiders == 0  # nothing decided before 80 characters follow
+    tr.feed(PAD, 1)
     # "Actually" (split) and the final "Wait," count; mid-sentence "actually" and "Waiting" do not.
-    tr.feed(" x", 1)
     assert tr.reconsiders == 2
+
+
+def test_working_fixes_are_not_counted():
+    """Rule A: a reconsider with a number, unit, code or maths right after it is the model fixing
+    its own work (real lines from Hermes's CAD thinking, 2026-12-12); only churn counts."""
+    tr = ThinkTracker(ThinkBudget(max_reconsiders=1))
+    working = [
+        "Hmm, actually the lips span z -17.62..-2.27, with the top around -2.3 and the follower below it all. ",
+        "Wait, rotation_matrix(angle, direction) rotates by angle about direction, by the right-hand rule. ",
+        "Actually, the script returns three values, not two, so the unpacking in the scan loop is wrong here. ",
+    ]
+    for line in working:
+        assert tr.feed(line, 1) is None
+    assert (tr.working, tr.reconsiders) == (3, 0)
+    assert tr.feed("Actually," + PAD, 1) is None  # first churn: 1 of 1 allowed
+    cut = tr.feed("Wait," + PAD, 1)  # second churn breaks the cap
+    assert cut == len(tr.raw) and tr.reconsiders == 2 and "3 working" in tr.reason

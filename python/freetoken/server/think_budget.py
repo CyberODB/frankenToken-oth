@@ -6,7 +6,12 @@ minutes before it acts. A prompt rule ("reconsider at most once") steers the ans
 the trained thinking style. This module caps the thinking itself:
 
 * ``FREETOKEN_THINK_MAX_RECONSIDERS=N``: allow N sentence-start "Actually"/"Wait"
-  reconsiders; when the next one starts, thinking is ended there.
+  reconsiders; when one more is seen, thinking is ended there. A "working fix" is not counted:
+  a reconsider with a number, unit, code or maths in the next 80 characters ("Hmm, actually
+  the lips span z -17.62..-2.27"). That is the model correcting its own work, not re-deciding
+  (rule A; user 2026-12-12 "its getting cut off too early some times"; backtest on 13 Hermes
+  replies: it still cut the 6 loop replies at 16-40% and none of 7 CAD replies cut by the old rule;
+  review page T:/robot/docs/think-budget/doubt-words-20261212.html).
 * ``FREETOKEN_THINK_BUDGET_TOKENS=T``: end thinking after T completion tokens of reasoning.
 
 Either unset or 0 disables that limit; both unset (the default) disables the feature. Only
@@ -14,8 +19,9 @@ the streaming chat path is capped (generation._generate_events_impl), and only t
 requests (a request with images is never cut, so the vision path stays untouched).
 
 How a cut works: the running generation is aborted, and a new one is submitted on the raw
-prompt string = the rendered chat prompt + the reasoning so far (cut before the dangling
-"Actually") + a short closing line + ``</think>``. The model then writes its answer (or tool
+prompt string = the rendered chat prompt + all the reasoning streamed so far (it ends inside the
+reconsider that broke the limit, since deciding needs the 80 characters after it, and those were
+already sent to the client) + a short closing line + ``</think>``. The model then writes its answer (or tool
 call) as if it had closed the thinking itself. The prefix cache makes the re-submit cheap.
 """
 
@@ -35,7 +41,10 @@ RECONSIDER_RE = re.compile(
 # An outside stop, not the model's own decision (user, 2026-12-12: "you kinda see where your thinking
 # was stopped and understand your turn was stopped but not why yet"). It names no reason on purpose.
 # What to do on seeing it is the model's prompt's job (computa: SOUL rule 11, report and wait).
-CLOSE_LINE = "\n\n[Stopped here. Your thinking was cut off from outside.]\n"
+# Rule A: a reconsider followed by any of these within WORKING_LOOKAHEAD characters is a working fix.
+WORKING_RE = re.compile(r"\d|[=(){}\[\]`×°±∓√]|\bmm\b|\.py\b|\breturns?\b")
+WORKING_LOOKAHEAD = 80
+CLOSE_LINE ="\n\n[Stopped here. Your thinking was cut off from outside.]\n"
 THINK_END = "</think>\n\n"
 
 
@@ -63,14 +72,14 @@ class ThinkTracker:
 
     ``feed`` takes each raw output chunk (before any parsing) and its completion-token
     count; it returns None to go on, or the index in ``raw`` where the thinking should
-    be cut (the start of the reconsider that broke the limit, or the end of the text for
-    the token budget)."""
+    be cut (always the end of the text so far, which the client has already seen)."""
 
     def __init__(self, budget: ThinkBudget) -> None:
         self.budget = budget
         self.raw = ""
         self.tokens = 0
         self.reconsiders = 0
+        self.working = 0  # reconsiders skipped as working fixes (rule A)
         self._scan_from = 0  # matches starting before this were already counted
         self.reason = ""
 
@@ -85,22 +94,20 @@ class ThinkTracker:
             for m in RECONSIDER_RE.finditer(self.raw, start):
                 if m.start() < self._scan_from:
                     continue
-                # A word cut at the chunk end ("Actu") is not a match yet; a full word
-                # right at the end might still grow ("Waiting"), so wait for one more char.
-                if m.end() == len(self.raw):
+                # Decide only once the next WORKING_LOOKAHEAD characters are in. That also
+                # covers a word still growing at the chunk end ("Actu", "Waiting").
+                after = self.raw[m.end(): m.end() + WORKING_LOOKAHEAD]
+                if len(after) < WORKING_LOOKAHEAD:
                     break
                 self._scan_from = m.end()
+                if WORKING_RE.search(after):
+                    self.working += 1
+                    continue
                 self.reconsiders += 1
                 if self.reconsiders > b.max_reconsiders:
-                    self.reason = f"{self.reconsiders} reconsiders"
-                    return self._sentence_start(m.start())
+                    self.reason = f"{self.reconsiders} reconsiders ({self.working} working fixes not counted)"
+                    return len(self.raw)
         if b.max_tokens and self.tokens >= b.max_tokens:
             self.reason = f"{self.tokens} reasoning tokens"
             return len(self.raw)
         return None
-
-    def _sentence_start(self, idx: int) -> int:
-        # Drop the whitespace/filler before the marker too, so the kept text ends cleanly.
-        while idx > 0 and self.raw[idx - 1] in " \t":
-            idx -= 1
-        return idx
