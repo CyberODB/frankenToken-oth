@@ -32,10 +32,10 @@ RECONSIDER_RE = re.compile(
     r"(?:(?<=[.!?\n])|^)[ \t]*(?:(?:Hmm|Oh|But|OK|Okay|No),?[ \t]+)?(?:[Aa]ctually|[Ww]ait)\b"
 )
 
-CLOSE_LINE = (
-    "\n\nThat is enough reconsidering. I'll go with the plan I have now and put any "
-    "remaining doubt in one line of my answer.\n"
-)
+# An outside stop, not the model's own decision (user, 2026-12-12: "you kinda see where your thinking
+# was stopped and understand your turn was stopped but not why yet"). It names no reason on purpose.
+# What to do on seeing it is the model's prompt's job (computa: SOUL rule 11, report and wait).
+CLOSE_LINE = "\n\n[Stopped here. Your thinking was cut off from outside.]\n"
 THINK_END = "</think>\n\n"
 
 
