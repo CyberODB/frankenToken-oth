@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import List
 
 import torch
@@ -105,7 +106,11 @@ class LinearStatePool:
             return
         # Pinned so the D2H archive at a chunk drain is async; raises without a device (CPU tests).
         # Allocated pinned directly: pin_memory() on a tensor copies, doubling a multi-GB bank.
-        opts = {"device": "cpu", "pin_memory": self._device.type == "cuda"}
+        # ROCm fork 2026-12-12: FREETOKEN_HOST_BANK_PAGEABLE=1 keeps the bank in plain RAM. The pinned bank sits outside
+        # FREETOKEN_PIN_BUDGET_GB and was the one new pinned allocation in the 2026-12-11 dev BSOD; pageable copies are
+        # synchronous, a few ms per 61.5 MiB slot against a multi-second chunk.
+        pin = self._device.type == "cuda" and os.environ.get("FREETOKEN_HOST_BANK_PAGEABLE") != "1"
+        opts = {"device": "cpu", "pin_memory": pin}
         self.host_conv_states = torch.zeros(
             (n_layers, self._num_host_slots, local_conv_dim, group.conv_kernel_dim - 1),
             dtype=self._conv_dtype, **opts,
