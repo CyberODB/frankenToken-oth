@@ -32,8 +32,8 @@
 name: Release wheels
 
 on:
-  push:
-    tags: ["v*"]
+  # tag trigger DISABLED 2026-12-14 (odb): inherited PyPI/self-hosted-EC2 lane, not ours.
+  # Re-enable only after review. Undo: git revert the disable commit (history is the backup).
   workflow_dispatch:
     inputs:
       testpypi_rehearsal:
