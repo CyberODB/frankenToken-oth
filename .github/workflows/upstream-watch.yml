@@ -1,0 +1,129 @@
+# upstream-watch.yml â€” FreeToken-ROCm upstream maintenance watcher (deployed 2026-12-14)
+# Watches FlashML-org/FreeToken (tags + main). Opens PRs into qwen4-compat (integration branch).
+# Never merges, never touches stable. State lives in .upstream-state.json on the integration branch.
+# Maxritz dropped 2026-12-14 (ODB): dormant since 2026-09-20; its 45 unique commits stay on GitHub
+# for attribution/manual cherry-pick â€” remote kept in-repo, no auto-tracking. Public repo: no secrets stored.
+name: upstream-watch
+on:
+  schedule:
+    - cron: "23 6 * * *"   # daily 06:23 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Re-check even if state unchanged"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: CyberODB/frankenToken-oth
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: qwen4-compat
+          fetch-depth: 0
+      - name: Fetch watched refs
+        run: |
+          git remote -v | grep -q upstream || git remote add upstream https://github.com/FlashML-org/FreeToken.git
+          git remote -v | grep -q maxritz || git remote add maxritz https://github.com/Maxritz/FreeToken-ROCm.git  # attribution/cherry-pick only, not watched
+          git fetch upstream --tags --no-recurse-submodules
+      - name: Mint computa app token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.COMPUTA_APP_ID }}
+          private-key: ${{ secrets.COMPUTA_APP_PRIVATE_KEY }}
+          owner: CyberODB
+          repositories: frankenToken-oth
+      - name: Point origin at app token
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git config --unset-all http.https://github.com/.extraheader || true
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/CyberODB/frankenToken-oth.git"
+      - name: Load state
+        id: state
+        run: |
+          if [ -f .upstream-state.json ]; then cp .upstream-state.json /tmp/state.json; else echo '{}' > /tmp/state.json; fi
+          cat /tmp/state.json
+      - name: Detect new upstream release tag
+        id: tag
+        run: |
+          latest=$(git tag --sort=-v:refname -l 'v*' | head -1)
+          last=$(python3 -c "import json;print(json.load(open('/tmp/state.json')).get('upstream_tag',''))")
+          echo "latest=$latest last=$last"
+          if [ "$latest" != "$last" ] || [ "${{ inputs.force }}" = "true" ]; then echo "new=true" >> "$GITHUB_OUTPUT"; echo "tag=$latest" >> "$GITHUB_OUTPUT"; else echo "new=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Detect upstream main movement
+        id: umain
+        run: |
+          sha=$(git rev-parse upstream/main)
+          last=$(python3 -c "import json;print(json.load(open('/tmp/state.json')).get('upstream_main',''))")
+          echo "sha=$sha last=$last"
+          if [ "$sha" != "$last" ]; then echo "new=true" >> "$GITHUB_OUTPUT"; else echo "new=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Open sync PR (tag)
+        if: steps.tag.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          br="sync/upstream-${{ steps.tag.outputs.tag }}"
+          git config user.name "computa-bot[bot]"; git config user.email "computa-bot[bot]@users.noreply.github.com"
+          git checkout -B "$br" qwen4-compat
+          if git merge "${{ steps.tag.outputs.tag }}" -m "sync: merge upstream ${{ steps.tag.outputs.tag }}"; then
+            git push -f origin "$br"
+            n=$(gh pr list --head "$br" --state open --json number -q 'length')
+            if [ "$n" = "0" ]; then gh pr create --base qwen4-compat --head "$br" --title "sync: upstream ${{ steps.tag.outputs.tag }}" --body "Auto-sync of upstream tag ${{ steps.tag.outputs.tag }} ($(git rev-parse --short ${{ steps.tag.outputs.tag }})). Source: FlashML-org/FreeToken. Dest: qwen4-compat. Do not promote to stable without hardware validation."; fi
+          else
+            files=$(git diff --name-only --diff-filter=U)
+            git merge --abort
+            git checkout qwen4-compat
+            gh issue create --title "sync conflict: upstream ${{ steps.tag.outputs.tag }}" --body "Upstream tag ${{ steps.tag.outputs.tag }} conflicts with qwen4-compat in these files - manual review needed, no branch pushed:
+          $files"
+          fi
+      - name: Open sync PR (upstream main)
+        if: steps.umain.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          br="sync/upstream-main-$(git rev-parse --short upstream/main)"
+          git config user.name "computa-bot[bot]"; git config user.email "computa-bot[bot]@users.noreply.github.com"
+          git checkout -B "$br" qwen4-compat
+          if git merge upstream/main -m "sync: merge upstream main"; then
+            git push -f origin "$br"
+            n=$(gh pr list --head "$br" --state open --json number -q 'length')
+            if [ "$n" = "0" ]; then gh pr create --base qwen4-compat --head "$br" --title "sync: upstream main $(git rev-parse --short upstream/main)" --body "Auto-sync of upstream/main. Review ROCm-specific files before merge."; fi
+          else
+            files=$(git diff --name-only --diff-filter=U)
+            git merge --abort
+            git checkout qwen4-compat
+            gh issue create --title "sync conflict: upstream main $(git rev-parse --short upstream/main)" --body "Upstream/main moved to $(git rev-parse upstream/main) and conflicts with qwen4-compat in these files - manual review needed, no branch pushed:
+          $files"
+          fi
+      - name: Light CI on sync PRs
+        if: startsWith(github.ref, 'refs/heads/sync/')
+        run: |
+          # pytest is broken in our trees (utils.h compile) â€” use py_compile + ps1 parse only
+          findˆ[˜[YH	Ê‹œIÈ[™]Ù\ˆ™Ú]ÒPQ\š[‹Ù]‹Û[\™ÜÈL\ˆ[L]ÛŒÈ[HWØÛÛ\[H^]BˆXÚÈœWØÛÛ\[HÚÈ‚ˆH˜[YNˆ\]Hİ]BˆYˆ[Ø^\Ê
+Bˆ[‚ˆÒÕÒÑSˆ	ŞÈİ\Ë˜\]ÚÙ[‹›İ]]ËÚÙ[ˆ_Bˆ[ˆˆÚ]ÚXÚÛİ]]Ù[XÛÛ\]È™]™\ˆ\ÚHŞ[˜ËXœ˜[˜ÚY\™ÙHÛÛ[Z][ÈH[YÜ˜][Ûˆœ˜[˜ÚˆÚ]ÛÛ™šYÈ\Ù\‹›˜[YH˜ÛÛ\]KX›İØ›İHÈÚ]ÛÛ™šYÈ\Ù\‹™[XZ[˜ÛÛ\]KX›İØ›İP\Ù\œË››Ü™\K™Ú]X‹˜ÛÛH‚ˆ]ÛŒÈH	ÑSÑ‰Âˆ[\ÜœÛÛ‹İXœ›ØÙ\ÜÂˆÈHœÛÛ‹›ØY
+Ü[Š	Ëİ\Üİ]KšœÛÛ‰ÊJBˆYˆİ]
+ŠNˆ™]\›ˆ‹œİš\
+
+HÜˆË™Ù]
+	Ş	Ë	ÉÊBˆN‚ˆÖÉİ\İ™X[WİYÉ×HHİXœ›ØÙ\ÜË˜ÚXÚ×Ûİ]]
+ÉÙÚ]	Ë	İYÉË	ËK\ÛÜK]œ™Y›˜[YIË	Ë[	Ë	İŠ‰×JK™XÛÙJ
+KœÜ]
+
+VÌBˆÖÉİ\İ™X[WÛXZ[‰×HHİXœ›ØÙ\ÜË˜ÚXÚ×Ûİ]]
+ÉÙÚ]	Ë	Ü™]‹\\œÙIË	İ\İ™X[KÛXZ[‰×JK™XÛÙJ
+Kœİš\
+
+Bˆ^Ù\^Ù\[Ûˆ\ÈN‚ˆš[
+	Üİ]H\]HÚÚ\Y‰ËJBˆœÛÛ‹™[\
+ËÜ[Š	Ë\İ™X[K\İ]KšœÛÛ‰Ë	İÉÊK[™[LJBˆSÑ‚ˆÚ]Y\İ™X[K\İ]KšœÛÛˆ‹Ù]‹Û[YBˆÚ]ÛÛ[Z][H˜ÚÜ™Nˆ\İ™X[K]Ø]Úİ]Hˆ	‰ˆÚ]\ÚÜšYÚ[ˆPQœ]Ù[XÛÛ\]XÚÈ››Èİ]HÚ[™ÙH‚
