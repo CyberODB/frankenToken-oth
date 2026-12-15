@@ -110,20 +110,25 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/sync/')
         run: |
           # pytest is broken in our trees (utils.h compile) â€” use py_compile + ps1 parse only
-          findˆ[˜[YH	Ê‹œIÈ[™]Ù\ˆ™Ú]ÒPQ\š[‹Ù]‹Û[\™ÜÈL\ˆ[L]ÛŒÈ[HWØÛÛ\[H^]BˆXÚÈœWØÛÛ\[HÚÈ‚ˆH˜[YNˆ\]HÝ]BˆYŽˆ[Ø^\Ê
-Bˆ[Ž‚ˆÒÕÒÑSŽˆ	ÞÈÝ\Ë˜\]ÚÙ[‹›Ý]]ËÚÙ[ˆ_Bˆ[ŽˆˆÚ]ÚXÚÛÝ]]Ù[XÛÛ\]È™]™\ˆ\ÚHÞ[˜ËXœ˜[˜ÚY\™ÙHÛÛ[Z][ÈH[YÜ˜][Ûˆœ˜[˜ÚˆÚ]ÛÛ™šYÈ\Ù\‹›˜[YH˜ÛÛ\]KX›ÝØ›ÝHŽÈÚ]ÛÛ™šYÈ\Ù\‹™[XZ[˜ÛÛ\]KX›ÝØ›ÝP\Ù\œË››Ü™\K™Ú]X‹˜ÛÛH‚ˆ]ÛŒÈH	ÑSÑ‰Âˆ[\ÜœÛÛ‹ÝXœ›ØÙ\ÜÂˆÈHœÛÛ‹›ØY
-Ü[Š	ËÝ\ÜÝ]KšœÛÛ‰ÊJBˆYˆÝ]
-ŠNˆ™]\›ˆ‹œÝš\
-
-HÜˆË™Ù]
-	Þ	Ë	ÉÊBˆžN‚ˆÖÉÝ\Ý™X[WÝYÉ×HHÝXœ›ØÙ\ÜË˜ÚXÚ×ÛÝ]]
-ÉÙÚ]	Ë	ÝYÉË	ËK\ÛÜK]Žœ™Y›˜[YIË	Ë[	Ë	ÝŠ‰×JK™XÛÙJ
-KœÜ]
-
-VÌBˆÖÉÝ\Ý™X[WÛXZ[‰×HHÝXœ›ØÙ\ÜË˜ÚXÚ×ÛÝ]]
-ÉÙÚ]	Ë	Ü™]‹\\œÙIË	Ý\Ý™X[KÛXZ[‰×JK™XÛÙJ
-KœÝš\
-
-Bˆ^Ù\^Ù\[Ûˆ\ÈN‚ˆš[
-	ÜÝ]H\]HÚÚ\Y‰ËJBˆœÛÛ‹™[\
-ËÜ[Š	Ë\Ý™X[K\Ý]KšœÛÛ‰Ë	ÝÉÊK[™[LJBˆSÑ‚ˆÚ]Y\Ý™X[K\Ý]KšœÛÛˆ‹Ù]‹Û[YBˆÚ]ÛÛ[Z][H˜ÚÜ™Nˆ\Ý™X[K]Ø]ÚÝ]Hˆ	‰ˆÚ]\ÚÜšYÚ[ˆPQœ]Ù[XÛÛ\]XÚÈ››ÈÝ]HÚ[™ÙH‚
+          find . -name '*.py' -newer .git/HEAD -print0 2>/dev/null | xargs -0 -r -n50 python3 -m py_compile || exit 1
+          echo "py_compile ok"
+      - name: Update state
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git checkout qwen4-compat  # never push a sync-branch merge commit into the integration branch
+          git config user.name "computa-bot[bot]"; git config user.email "computa-bot[bot]@users.noreply.github.com"
+          python3 - <<'EOF'
+          import json, subprocess
+          s = json.load(open('/tmp/state.json'))
+          def out(v): return v.strip() or s.get('x','')
+          try:
+              s['upstream_tag'] = subprocess.check_output(['git','tag','--sort=-v:refname','-l','v*']).decode().split()[0]
+              s['upstream_main'] = subprocess.check_output(['git','rev-parse','upstream/main']).decode().strip()
+          except Exception as e:
+              print('state update skipped:', e)
+          json.dump(s, open('.upstream-state.json','w'), indent=1)
+          EOF
+          git add .upstream-state.json 2>/dev/null || true
+          git commit -m "chore: upstream-watch state" && git push origin HEAD:qwen4-compat || echo "no state change"
