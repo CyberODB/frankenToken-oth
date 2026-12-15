@@ -36,11 +36,13 @@ NO_REASONING_FORMAT = {
     "Mistral3ForConditionalGeneration",
     "Qwen2ForCausalLM",
     "Qwen2GGUFForCausalLM",
+    "Lfm2GGUFForCausalLM",
+    "Lfm2MoeGGUFForCausalLM",
 }
 
 # `llama3` is the end of the cascade -- the answer when nothing matched.
 GENERIC_TOOL_CALL_FALLBACK = "llama3"
-NO_DEDICATED_TOOL_FORMAT = {"LlamaForCausalLM", "LlamaGGUFForCausalLM"}
+NO_DEDICATED_TOOL_FORMAT = {"LlamaForCausalLM", "LlamaGGUFForCausalLM", "Lfm2GGUFForCausalLM", "Lfm2MoeGGUFForCausalLM"}
 
 
 class _Config:
