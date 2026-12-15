@@ -84,8 +84,7 @@ jobs:
             files=$(git diff --name-only --diff-filter=U)
             git merge --abort
             git checkout qwen4-compat
-            gh issue create --title "sync conflict: upstream ${{ steps.tag.outputs.tag }}" --body "Upstream tag ${{ steps.tag.outputs.tag }} conflicts with qwen4-compat in these files - manual review needed, no branch pushed:
-          $files"
+          { echo "## $(date -u +%FT%TZ) upstream tag ${{ steps.tag.outputs.tag }}"; echo "$files" | sed 's/^/- /'; } >> .sync-conflicts.md && git add .sync-conflicts.md && git commit -m "watch: conflict report upstream tag" && git push origin HEAD:qwen4-compat || echo "report push failed"
           fi
       - name: Open sync PR (upstream main)
         if: steps.umain.outputs.new == 'true'
@@ -103,8 +102,7 @@ jobs:
             files=$(git diff --name-only --diff-filter=U)
             git merge --abort
             git checkout qwen4-compat
-            gh issue create --title "sync conflict: upstream main $(git rev-parse --short upstream/main)" --body "Upstream/main moved to $(git rev-parse upstream/main) and conflicts with qwen4-compat in these files - manual review needed, no branch pushed:
-          $files"
+          { echo "## $(date -u +%FT%TZ) upstream/main $(git rev-parse --short upstream/main) -> $(git rev-parse upstream/main)"; echo "$files" | sed 's/^/- /'; } >> .sync-conflicts.md && git add .sync-conflicts.md && git commit -m "watch: conflict report upstream main" && git push origin HEAD:qwen4-compat || echo "report push failed"
           fi
       - name: Light CI on sync PRs
         if: startsWith(github.ref, 'refs/heads/sync/')
