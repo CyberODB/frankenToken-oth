@@ -282,3 +282,51 @@ def test_two_qsa_layers_keep_separate_slab_slots(monkeypatch):
 
     slab = fixture.pool.cmp_k_cache
     assert not torch.equal(slab(0), slab(1))
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.version.hip is not None
+        and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
+    ),
+    reason="octave kernels need gfx1200/gfx1201",
+)
+def test_octave_verify_matches_decode():
+    """Octave KV under verify must land on the same tokens as step decode: all-accepted verify
+    rows, then the same positions one at a time -- outputs and the closed group's slab row equal."""
+    from freetoken.kvcache.format import OCTAVE
+
+    config = parsed_config()
+    rows, ratio = 4, config.qwen4_args.index_ratio
+    fixture = Fixture(config, num_pages=64, kv_format=OCTAVE, num_speculative_tokens=rows - 1)
+    attn = fixture.layer(QSA_LAYER)
+    length = 301  # group 300..303 is open after the prompt; the first verify closes it
+    x = _inputs(fixture, [length], extra=rows * 2)[0]
+    spec, decode = fixture.req(0, 0, length), fixture.req(1, 0, length)
+
+    attn.forward(torch.cat([x[:length]] * 2), fixture.batch([spec, decode], "prefill"))
+
+    spec_outs, decode_outs = [], []
+    for rnd in range(2):
+        fixture.step(spec, rows)
+        spec_outs.append(
+            attn.forward(
+                x[length + rnd * rows : length + (rnd + 1) * rows], fixture.batch([spec], "verify")
+            )
+        )
+        for step in range(rows):
+            pos = length + rnd * rows + step
+            fixture.step(decode, 1)
+            decode_outs.append(attn.forward(x[pos : pos + 1], fixture.batch([decode], "decode")))
+    torch.testing.assert_close(
+        torch.cat(spec_outs).float(), torch.cat(decode_outs).float(), rtol=2e-2, atol=2e-2
+    )
+
+    # the closed group's compressed row must match between the two paths
+    group = length - length % ratio
+    slab = fixture.pool.cmp_k_cache
+    got = slab(0)[int(fixture.page_table[spec.table_idx, group]) // ratio].float()
+    want = slab(0)[int(fixture.page_table[decode.table_idx, group]) // ratio].float()
+    torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)

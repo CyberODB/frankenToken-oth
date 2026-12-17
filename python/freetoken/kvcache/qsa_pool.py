@@ -100,6 +100,7 @@ class QSAKVCache(MHAKVCache):
         kv_format: KVFormat = NONE,
         index_fp8: bool = False,
         max_forward_tokens: int = 0,
+        num_speculative_tokens: int = 0,
     ) -> None:
         if kv_format is OCTAVE:
             from freetoken.kernel import octave
@@ -108,8 +109,12 @@ class QSAKVCache(MHAKVCache):
                 raise ValueError(f"--kv-cache-dtype octave needs head_dim {octave.HEAD_DIM}, got {head_dim}")
             if octave.slot_bytes() != OCTAVE.pair_bytes:
                 raise ValueError(f"octave kernels store {octave.slot_bytes()} B per token-head, format says {OCTAVE.pair_bytes}")
-        if kv_format is OCTAVE and ring_capacity is not None and ring_capacity > self.ring_capacity_for(index_ratio):
-            raise ValueError("--kv-cache-dtype octave does not serve speculative decoding yet")
+        # Spec decode widens the pending ring by the draft depth (ring_capacity_for); accept
+        # exactly that width. Any other width is a sizing bug, not a feature gate.
+        if kv_format is OCTAVE and ring_capacity is not None and ring_capacity != self.ring_capacity_for(index_ratio, num_speculative_tokens):
+            raise ValueError(
+                f"octave ring width {ring_capacity} must equal ring_capacity_for(index_ratio={index_ratio}, num_speculative_tokens={num_speculative_tokens})"
+            )
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
             raise ValueError(

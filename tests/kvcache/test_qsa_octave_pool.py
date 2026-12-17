@@ -20,6 +20,7 @@ from freetoken.kvcache.format import OCTAVE
 from freetoken.kvcache.qsa_pool import (
     OCTAVE_SINK_ENTRIES,
     QSAKVCache,
+    _INDEX_DTYPE_BYTES,
     octave_forward_tokens,
     octave_table_bytes,
     octave_window_entries,
@@ -72,7 +73,7 @@ def test_table_bytes_qwen4_arithmetic():
 # ------------------------------------------------------------------ budget (CPU)
 
 
-def _config(*, max_running_req=1, max_forward_len=8192, kv_format=OCTAVE):
+def _config(*, max_running_req=1, max_forward_len=8192, kv_format=OCTAVE, decode_rows_per_req=1):
     spec = KVCacheGroupSpec(
         name="full", layer_ids=LAYER_IDS, num_kv_heads=HKV, head_dim=D, sliding_window=None,
         index_head_dim=32, num_index_layers=4, index_ratio=4, attn_type=AttnType.QSA,
@@ -82,6 +83,7 @@ def _config(*, max_running_req=1, max_forward_len=8192, kv_format=OCTAVE):
     return SimpleNamespace(
         model_config=mc, page_size=PAGE, dtype=torch.bfloat16, tp_info=SimpleNamespace(size=1),
         max_running_req=max_running_req, max_forward_len=max_forward_len, kv_format=kv_format,
+        decode_rows_per_req=decode_rows_per_req,
     )
 
 
@@ -191,4 +193,38 @@ def test_octave_rejects_other_head_dims():
             num_kv_heads=HKV, num_layers=8, head_dim=128, num_pages=4, page_size=PAGE,
             dtype=torch.bfloat16, device=torch.device("cuda"), index_head_dim=32, num_index_layers=4,
             index_ratio=4, num_req_slots=2, layer_ids=LAYER_IDS, kv_format=OCTAVE,
+        )
+
+
+# ------------------------------------------------------------------ spec decode (widened ring)
+
+
+def test_kv_cost_prices_the_widened_ring():
+    # decode_rows_per_req 4 = 3 draft tokens: ring 4 -> ring_capacity_for(4, 3) = 8 rows
+    _, base, _, _ = QSAKVCache.kv_cost(_config(decode_rows_per_req=1))
+    _, spec, _, _ = QSAKVCache.kv_cost(_config(decode_rows_per_req=4))
+    slots, row = 2, 32 * 4  # num_req_slots (max_running_req=1) x index_head_dim x num_index_layers
+    assert spec - base == slots * row * (QSAKVCache.ring_capacity_for(4, 3) - 4) * _INDEX_DTYPE_BYTES
+
+
+@needs_rdna4
+def test_pool_accepts_the_spec_widened_ring():
+    pool = QSAKVCache(
+        num_kv_heads=HKV, num_layers=8, head_dim=D, num_pages=4, page_size=PAGE,
+        dtype=torch.bfloat16, device=torch.device("cuda"), index_head_dim=32, num_index_layers=4,
+        index_ratio=4, num_req_slots=2, layer_ids=LAYER_IDS, kv_format=OCTAVE,
+        ring_capacity=QSAKVCache.ring_capacity_for(4, 3), num_speculative_tokens=3,
+    )
+    assert pool.ring_capacity == QSAKVCache.ring_capacity_for(4, 3) == 8
+    assert pool.pending_ring(0).shape == (2, 8, 32)
+
+
+@needs_rdna4
+def test_pool_rejects_a_ring_width_that_is_not_the_spec_depth():
+    with pytest.raises(ValueError, match="ring width"):
+        QSAKVCache(
+            num_kv_heads=HKV, num_layers=8, head_dim=D, num_pages=4, page_size=PAGE,
+            dtype=torch.bfloat16, device=torch.device("cuda"), index_head_dim=32, num_index_layers=4,
+            index_ratio=4, num_req_slots=2, layer_ids=LAYER_IDS, kv_format=OCTAVE,
+            ring_capacity=QSAKVCache.ring_capacity_for(4, 3), num_speculative_tokens=0,
         )

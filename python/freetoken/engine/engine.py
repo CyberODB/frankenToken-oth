@@ -301,8 +301,9 @@ def _validate_kv_format(config, model_config) -> None:
         arch = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "")
         if not arch.startswith(("gfx1200", "gfx1201")):
             raise ValueError(f"--kv-cache-dtype octave runs on RDNA4 (gfx1200/gfx1201) only, got {arch or 'no HIP device'}")
-        if getattr(config, "decode_rows_per_req", 1) != 1:
-            raise ValueError("--kv-cache-dtype octave does not serve speculative decoding yet")
+        # Speculative decoding (decode_rows_per_req > 1) is served on octave: the pending ring
+        # widens by the draft depth (ring_capacity_for) and verify == decode is pinned by
+        # tests/models/qwen4_exp/test_qsa_backend.py::test_octave_verify_matches_decode.
 
 
 def _validate_attention_backend_choice(config, override, required: frozenset[AttnType]) -> None:
