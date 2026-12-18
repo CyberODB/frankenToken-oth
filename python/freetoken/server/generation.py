@@ -217,7 +217,10 @@ class GenSpec:
 # Default max output (decode) tokens when a request omits one. Overridable per server via
 # --max-output-tokens (the Responses adapter passes that through); clamped to the remaining
 # context by the scheduler regardless.
-DEFAULT_MAX_OUTPUT_TOKENS = 32768
+# 2026-12-14 audit: capped default output (was 32768). A request that omits max_tokens could hold
+# the single running slot ~9 min (32768 tokens at ~60 tok/s); 8192 bounds it to ~2 min.
+# Per-server override stays: --max-output-tokens. Undo: set back to 32768.
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
 
 
 def resolve_sampling(
