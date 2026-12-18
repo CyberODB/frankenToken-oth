@@ -208,27 +208,50 @@ def test_decode_graph_replay_matches_eager(rows_per_req):
         assert torch.equal(replayed, eager), f"graph replay diverged at {phase} step {step}"
 
 
+def _is_rdna4() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is not None
+        and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
+    )
+
+
 @requires_cuda
-def test_verify_after_rejected_rows_compresses_like_decode():
-    """A verify whose last rows get rejected must leave the pending ring able to close the open group: the next verify compresses it as decode steps do."""
+@pytest.mark.parametrize("octave", [False, True], ids=["bf16", "octave"])
+def test_verify_after_rejected_rows_compresses_like_decode(octave):
+    """A verify whose last rows get rejected must leave the pending ring able to close the open group: the next verify compresses it as decode steps do.
+    The octave case also checks the attention output of the second verify against decode
+    (2026-12-17, claude-code/claude-opus-5-5): a rejected draft's K/V must not leak into later reads."""
+    from freetoken.kvcache.format import NONE, OCTAVE
+
+    if octave and not _is_rdna4():
+        pytest.skip("octave kernels need gfx1200/gfx1201")
     config = parsed_config()
     rows, ratio = 4, config.qwen4_args.index_ratio
-    fixture = Fixture(config, num_pages=64, num_speculative_tokens=rows - 1)
+    fixture = Fixture(config, num_pages=64, num_speculative_tokens=rows - 1, kv_format=OCTAVE if octave else NONE)
     attn = fixture.layer(QSA_LAYER)
     # group 300..303 is open after the prompt, its first member in the ring
     length = 301
     x = _inputs(fixture, [length], extra=rows + 1)[0]
+    # the rejected drafts are different tokens from the ones later accepted at the same positions
+    junk = torch.randn_like(x[length : length + rows]) * 4
     spec, decode = fixture.req(0, 0, length), fixture.req(1, 0, length)
     attn.forward(torch.cat([x[:length]] * 2), fixture.batch([spec, decode], "prefill"))
     # verify 301..304 and keep only 301, then verify 302..305, which closes the group at 303
     fixture.step(spec, rows)
-    attn.forward(x[length : length + rows], fixture.batch([spec], "verify"))
+    first = torch.cat([x[length : length + 1], junk[1:]])
+    attn.forward(first, fixture.batch([spec], "verify"))
     spec.device_len = length + 1
     fixture.step(spec, rows)
-    attn.forward(x[length + 1 : length + 1 + rows], fixture.batch([spec], "verify"))
-    for position in range(length, length + 3):
+    spec_out = attn.forward(x[length + 1 : length + 1 + rows], fixture.batch([spec], "verify"))
+    decode_outs = []
+    for position in range(length, length + 1 + rows):
         fixture.step(decode)
-        attn.forward(x[position : position + 1], fixture.batch([decode], "decode"))
+        decode_outs.append(attn.forward(x[position : position + 1], fixture.batch([decode], "decode")))
+    if octave:
+        torch.testing.assert_close(
+            spec_out.float(), torch.cat(decode_outs[1:]).float(), rtol=2e-2, atol=2e-2
+        )
 
     group = length - length % ratio
     slab = fixture.pool.cmp_k_cache(0)
