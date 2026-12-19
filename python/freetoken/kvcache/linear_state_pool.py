@@ -134,13 +134,19 @@ class LinearStatePool:
                 (n_layers, self._num_host_slots, local_v_heads, group.key_head_dim, 1),
                 dtype=torch.float32, **opts,
             )
-        # Test aid: FREETOKEN_BANK_SIM_FILE names a text file read at each archive ("dtype=bf16|int8|fp32",
-        # "stride=N" lines). With an fp32 bank it applies that rounding to the saved copy (same error, no RAM saved),
-        # so all modes can be compared in one engine run without restarts.
+        # Test aid: FREETOKEN_BANK_SIM_FILE names a text file read at each archive ("dtype=<codec spec>" and
+        # "stride=N" lines; specs in bank_codecs.py, e.g. bf16, int8, zfp-acc:1e-4, lowrank:32). With an fp32 bank
+        # the saved copy is encoded+decoded once (same error as the real codec, no RAM saved), so modes can be
+        # compared in one engine run without restarts.
         self._sim_file = os.environ.get("FREETOKEN_BANK_SIM_FILE", "").strip()
         self._sim_cache = (None, ("fp32", 1))
+        # FREETOKEN_BANK_DUMP_DIR saves real states (.npz) for offline codec analysis. FREETOKEN_BANK_DUMP_AT
+        # ("16000,64000,128000") dumps the first boundary at or past each depth plus the boundary after it
+        # (a consecutive pair, for delta coding); without it the first FREETOKEN_BANK_DUMP_MAX archives.
         self._dump_dir = os.environ.get("FREETOKEN_BANK_DUMP_DIR", "").strip()
         self._dump_max = int(os.environ.get("FREETOKEN_BANK_DUMP_MAX", "4"))
+        self._dump_at = sorted(int(v) for v in os.environ.get("FREETOKEN_BANK_DUMP_AT", "").split(",") if v.strip())
+        self._dump_next = False
         self._dumped = 0
         self.host_slot_states = {
             spec.name: torch.full(
@@ -294,21 +300,14 @@ class LinearStatePool:
         bank-resident snapshots, so every bank slot is free again."""
         self._free_host_slots = list(range(1, self._num_host_slots))
 
-    def to_host(self, src: int, dst: int) -> None:
+    def to_host(self, src: int, dst: int, length: int | None = None) -> None:
         """Archive a device checkpoint into a bank slot (D2H, async from pinned RAM)."""
-        if self._dump_dir and self._dumped < self._dump_max:
-            self._dump_state(src)
+        if self._dump_dir and self._want_dump(length):
+            self._dump_state(src, length)
         self.host_conv_states[:, dst].copy_(self.conv_states[:, src], non_blocking=True)
         sim = self.sim_settings()[0] if self._bank_mode == "fp32" else "fp32"
         if self._bank_mode == "fp32" and sim != "fp32":
-            for layer in range(self.recurrent_states.shape[0]):
-                x = self.recurrent_states[layer, src].float()
-                if sim == "bf16":
-                    x = x.to(torch.bfloat16).float()
-                else:
-                    s = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) / 127.0
-                    x = torch.round(x / s).clamp_(-127, 127) * s
-                self.host_recurrent_states[layer, dst].copy_(x.to(self.host_recurrent_states.dtype), non_blocking=True)
+            self._sim_archive(sim, src, dst, length)
         elif self._bank_mode == "fp32":
             self.host_recurrent_states[:, dst].copy_(self.recurrent_states[:, src], non_blocking=True)
         else:
@@ -340,7 +339,7 @@ class LinearStatePool:
             for line in fh.read().decode("utf-8", "replace").splitlines():
                 k, _, v = line.partition("=")
                 k, v = k.strip().lower(), v.strip().lower()
-                if k == "dtype" and v in ("fp32", "bf16", "int8"):
+                if k == "dtype" and v:
                     dtype = v
                 elif k == "stride" and v.isdigit():
                     stride = max(1, int(v))
@@ -349,12 +348,51 @@ class LinearStatePool:
         logging.getLogger(__name__).warning(f"GDN bank sim: dtype={dtype} stride={stride} (from {self._sim_file})")
         return self._sim_cache[1]
 
-    def _dump_state(self, src: int) -> None:
+    def _sim_archive(self, spec: str, src: int, dst: int, length: int | None) -> None:
+        """Test path: encode+decode the state with a codec on the CPU, store the result in the fp32 bank."""
+        import logging
         import time as _time
+        log = logging.getLogger(__name__)
+        t0 = _time.perf_counter()
+        try:
+            from freetoken.kvcache import bank_codecs
+            err2 = ref2 = 0.0
+            nbytes = 0
+            for layer in range(self.recurrent_states.shape[0]):
+                x = self.recurrent_states[layer, src].float().cpu().numpy()
+                y, n = bank_codecs.roundtrip(spec, x)
+                nbytes += n
+                err2 += float(((y - x) ** 2).sum()); ref2 += float((x ** 2).sum())
+                self.host_recurrent_states[layer, dst].copy_(torch.from_numpy(y).to(self.host_recurrent_states.dtype))
+        except Exception as e:     # a missing codec library must not kill serving: fall back to an exact copy
+            log.warning(f"GDN bank sim: codec {spec!r} failed ({e!r}); stored exact copy")
+            self.host_recurrent_states[:, dst].copy_(self.recurrent_states[:, src])
+            return
+        full = self.recurrent_states[:, src].numel() * 4
+        log.warning(f"GDN bank sim: codec={spec} boundary={length} ratio={nbytes / full:.3f} "
+                    f"rel_err={(err2 / max(ref2, 1e-30)) ** 0.5:.2e} ms={(_time.perf_counter() - t0) * 1e3:.0f}")
+
+    def _want_dump(self, length: int | None) -> bool:
+        if not self._dump_at:
+            return self._dumped < self._dump_max
+        if self._dump_next:                      # the boundary right after a depth dump (delta pair)
+            self._dump_next = False
+            return True
+        if length is not None and self._dump_at and length >= self._dump_at[0]:
+            while self._dump_at and length >= self._dump_at[0]:
+                self._dump_at.pop(0)
+            self._dump_next = True
+            return True
+        return False
+
+    def _dump_state(self, src: int, length: int | None = None) -> None:
+        import time as _time
+        import numpy as np
         os.makedirs(self._dump_dir, exist_ok=True)
-        path = os.path.join(self._dump_dir, f"gdn-state-{_time.strftime('%Y%m%d-%H%M%S')}-{self._dumped}.pt")
-        torch.save({"recurrent": self.recurrent_states[:, src].detach().float().cpu(),
-                    "conv": self.conv_states[:, src].detach().float().cpu()}, path)
+        path = os.path.join(self._dump_dir,
+                            f"gdn-state-{_time.strftime('%Y%m%d-%H%M%S')}-{self._dumped}-len{length or 0}.npz")
+        np.savez(path, recurrent=self.recurrent_states[:, src].detach().float().cpu().numpy(),
+                 conv=self.conv_states[:, src].detach().float().cpu().numpy(), length=np.int64(length or 0))
         self._dumped += 1
 
     def from_host(self, src: int, dst: int) -> None:

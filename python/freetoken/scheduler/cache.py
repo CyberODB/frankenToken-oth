@@ -250,7 +250,7 @@ class CacheManager:
             return          # every bank slot is mid-restore: keep running without a new point
         frozen = req.mamba_ping_pong[1 - req.mamba_next_track_idx]
         host = pool.alloc_host(1)[0]
-        pool.to_host(frozen, host)
+        pool.to_host(frozen, host, length)
         if req.mamba_host_tracks is None:
             req.mamba_host_tracks = []
         req.mamba_host_tracks.append((length, host))
