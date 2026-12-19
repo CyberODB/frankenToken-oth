@@ -397,6 +397,9 @@ class LinearStatePool:
 
     def from_host(self, src: int, dst: int) -> None:
         """Restore a bank checkpoint into a live device slot (H2D) -- the resume path."""
+        if self._sim_file:     # test aid: lets the bench prove a resume read the bank, not a device copy
+            import logging
+            logging.getLogger(__name__).warning(f"GDN bank restore: host slot {src} -> device slot {dst}")
         self.conv_states[:, dst].copy_(self.host_conv_states[:, src], non_blocking=True)
         if self._bank_mode == "int8":
             for layer in range(self.recurrent_states.shape[0]):
