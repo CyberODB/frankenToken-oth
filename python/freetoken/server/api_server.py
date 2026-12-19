@@ -1076,6 +1076,47 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
         _reap_backend_workers(_GLOBAL_STATE.backend_processes)
 
 
+# ROCm fork 2026-12-19 (claude-code/claude-opus-5-5): prefill pre-warm. The engine's own _warmup_prefill runs only on
+# the triton attention backend (engine.py:763) and only at 80/128 tokens, so on qsa_sparse (Octave) the first real
+# prompt pays every first-chunk setup cost. FT_PREWARM_TOKENS="10000" (comma list allowed) sends that many token ids
+# to our own /v1/completions once the engine is ready, max_tokens 2, through the real scheduler / chunking / GDN path.
+# Off when unset. A real request that lands meanwhile just queues behind it. Undo: unset FT_PREWARM_TOKENS.
+def _start_prewarm(host: str, port: int, api_key: str | None) -> None:
+    spec = os.environ.get("FT_PREWARM_TOKENS", "").strip()
+    if not spec:
+        return
+    try:
+        lens = [int(x) for x in spec.split(",") if x.strip()]
+    except ValueError:
+        logger.warning(f"prewarm: FT_PREWARM_TOKENS={spec!r} is not a number list; skipped")
+        return
+
+    def _run() -> None:
+        import json as _json
+        import urllib.request
+
+        target = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        for n in lens:
+            if n < 2:
+                continue
+            ids = [1000 + (i * 7919) % 30000 for i in range(n)]  # spread ids, no long repeats
+            body = _json.dumps({"model": "prewarm", "prompt": ids, "max_tokens": 2, "temperature": 0}).encode()
+            req = urllib.request.Request(f"http://{target}:{port}/v1/completions", data=body,
+                                         headers={"Content-Type": "application/json"})
+            if api_key:
+                req.add_header("Authorization", f"Bearer {api_key}")
+            t0 = time.monotonic()
+            try:
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    r.read()
+                logger.info(f"prewarm: {n} tokens prefilled in {time.monotonic() - t0:.2f} s")
+            except Exception as e:  # noqa: BLE001 -- warmup only; never take the server down
+                logger.warning(f"prewarm: {n} tokens failed after {time.monotonic() - t0:.2f} s: {e}")
+                return
+
+    threading.Thread(target=_run, daemon=True, name="freetoken-prewarm").start()
+
+
 def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_shell: bool) -> None:
     """
     Run the frontend API server (FastAPI + uvicorn) and wire it to the tokenizer process via ZMQ.
@@ -1152,6 +1193,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
             _GLOBAL_STATE.maintenance_state = "serving"
             _GLOBAL_STATE.ready_at = time.monotonic()
             logger.info(f"API server is ready to serve on {host}:{port}")
+            _start_prewarm(host, port, config.api_key)
 
     def _on_failure(message: str) -> None:
         _GLOBAL_STATE.fatal_error = message
