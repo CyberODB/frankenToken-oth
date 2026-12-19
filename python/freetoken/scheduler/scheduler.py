@@ -1058,11 +1058,33 @@ class Scheduler(SchedulerIOMixin):
             )
 
     def _schedule_next_batch(self) -> ForwardInput | None:
-        # TODO: support other policies: e.g. DECODE first
-        batch = (
-            self.prefill_manager.schedule_next_batch(self.prefill_budget)
-            or self.decode_manager.schedule_next_batch()
-        )
+        # Default policy is prefill-first. FT_SCHED_FAIR=1 (2026-12-18, off by default) adds two things:
+        # after each prefill batch, running decodes get FT_SCHED_DECODE_STEPS steps (so a long chunked read
+        # no longer freezes streaming chats), and a short new prompt gets its own pass between the chunks
+        # of a long one (prefill.py short_first), so it no longer waits for the whole read.
+        if not hasattr(self, "_sched_fair"):
+            self._sched_fair = os.environ.get("FT_SCHED_FAIR", "0") == "1"
+            self._sched_decode_steps = max(0, int(os.environ.get("FT_SCHED_DECODE_STEPS", "8")))
+            self._decode_owed = 0
+            if self._sched_fair:
+                logger.info_rank0(f"scheduler: fair policy on (decode steps per prefill batch: {self._sched_decode_steps})")
+        if not self._sched_fair:
+            batch = (
+                self.prefill_manager.schedule_next_batch(self.prefill_budget)
+                or self.decode_manager.schedule_next_batch()
+            )
+        else:
+            batch = None
+            if self._decode_owed > 0 and self.decode_manager.runnable:
+                batch = self.decode_manager.schedule_next_batch()
+                self._decode_owed -= 1
+            if batch is None:
+                batch = self.prefill_manager.schedule_next_batch(self.prefill_budget, short_first=True)
+                if batch is not None:
+                    self._decode_owed = self._sched_decode_steps
+                else:
+                    self._decode_owed = 0
+                    batch = self.decode_manager.schedule_next_batch()
         if batch is None:
             return None
         forward_input = self._prepare_batch(batch)

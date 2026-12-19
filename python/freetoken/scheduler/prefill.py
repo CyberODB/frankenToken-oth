@@ -296,6 +296,10 @@ class PrefillAdder:
         return None
 
 
+# FT_SCHED_FAIR: passes in a row a long chunked prompt may be held back for short ones
+SHORT_FIRST_MAX_SKIPS = 4
+
+
 @dataclass
 class PrefillManager:
     cache_manager: CacheManager
@@ -320,9 +324,29 @@ class PrefillManager:
             )
         )
 
-    def schedule_next_batch(self, prefill_budget: int) -> Batch | None:
+    def _short_first_order(self, prefill_budget: int) -> Tuple[List[PendingReq] | None, dict]:
+        """FT_SCHED_FAIR: while a long prompt is mid-chunk, give new prompts whose uncached part fits
+        one pass a pass of their own first (whole budget each, so the long one's chunks stay full and
+        keep their snapshot boundaries). Capped so a stream of short ones cannot starve the long one."""
+        if not any(p.chunked_req is not None for p in self.pending_list):
+            self._short_skips = 0
+            return None, {}
+        est = {}
+        for p in self.pending_list:
+            if p.chunked_req is None:
+                m = self.cache_manager.match_req(p)
+                est[id(p)] = p.input_len - m.cuda_handle.cached_len
+        shorts = [p for p in self.pending_list if p.chunked_req is None and est[id(p)] <= prefill_budget]
+        if not shorts or getattr(self, "_short_skips", 0) >= SHORT_FIRST_MAX_SKIPS:
+            self._short_skips = 0
+            return None, {}
+        self._short_skips = getattr(self, "_short_skips", 0) + 1
+        return shorts, est
+
+    def schedule_next_batch(self, prefill_budget: int, short_first: bool = False) -> Batch | None:
         if len(self.pending_list) == 0:
             return None
+        order, est = self._short_first_order(prefill_budget) if short_first else (None, {})
 
         # estimated offset due to in-flight decode
         adder = PrefillAdder(
@@ -342,9 +366,13 @@ class PrefillManager:
         # once at admission, so continuation chunks (already-chunked reqs) contribute 0.
         log_new_tokens = 0
         log_cached_tokens = 0
-        for pending_req in self.pending_list:
+        admitted_ids = set()
+        for pending_req in (order if order is not None else self.pending_list):
             is_continuation = pending_req.chunked_req is not None
+            if order is not None and est[id(pending_req)] > adder.token_budget:
+                break  # a short one must not be split by a leftover budget; it waits for the next pass
             if req := adder.try_add_one(pending_req):
+                admitted_ids.add(id(pending_req))
                 pending_req.chunked_req = None
                 if isinstance(req, ChunkedReq):
                     pending_req.chunked_req = req
@@ -375,7 +403,9 @@ class PrefillManager:
                 break  # We cannot add more requests
         if len(reqs) == 0:
             return None
-        self.pending_list = chunked_list + self.pending_list[len(reqs) :]
+        # admitted ones leave the queue (the chunked ones come back at the front); same as the old
+        # prefix slice when the queue order was used, and correct for the short-first order too
+        self.pending_list = chunked_list + [p for p in self.pending_list if id(p) not in admitted_ids]
         batch = Batch(reqs=reqs, phase="prefill")
         batch.log_new_tokens = log_new_tokens
         batch.log_cached_tokens = log_cached_tokens
