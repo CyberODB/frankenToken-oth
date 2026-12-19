@@ -46,6 +46,8 @@ def build_health(state: Any, version: str) -> dict:
         "uptime_s": uptime_s,
         "maintenance": mstate,
         "version": version,
+        # ROCm fork 2026-12-19: true while the FT_PREWARM_TOKENS dummy prompt runs; requests still queue.
+        "warming": bool(getattr(state, "prewarming", False)),
     }
 
 

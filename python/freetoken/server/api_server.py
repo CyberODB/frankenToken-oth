@@ -165,6 +165,8 @@ class FrontendManager:
     maintenance_state: str = "loading"
     last_rebuild: Dict[str, Any] | None = None
     load_progress: Any = None
+    # True while the FT_PREWARM_TOKENS dummy prompt runs (ROCm fork 2026-12-19).
+    prewarming: bool = False
     # Monotonic timestamp the server became ready; drives /health + /v1/stats uptime without
     # being affected by wall-clock adjustments.
     ready_at: float | None = None
@@ -971,6 +973,7 @@ async def cache_status():
     state = get_global_state()
     return {
         "state": state.maintenance_state,
+        "warming": bool(getattr(state, "prewarming", False)),
         "last_rebuild": state.last_rebuild,
         "geometry": cache_geometry(state),
     }
@@ -1096,24 +1099,31 @@ def _start_prewarm(host: str, port: int, api_key: str | None) -> None:
         import urllib.request
 
         target = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-        for n in lens:
-            if n < 2:
-                continue
-            ids = [1000 + (i * 7919) % 30000 for i in range(n)]  # spread ids, no long repeats
-            body = _json.dumps({"model": "prewarm", "prompt": ids, "max_tokens": 2, "temperature": 0}).encode()
-            req = urllib.request.Request(f"http://{target}:{port}/v1/completions", data=body,
-                                         headers={"Content-Type": "application/json"})
-            if api_key:
-                req.add_header("Authorization", f"Bearer {api_key}")
-            t0 = time.monotonic()
-            try:
-                with urllib.request.urlopen(req, timeout=600) as r:
-                    r.read()
-                logger.info(f"prewarm: {n} tokens prefilled in {time.monotonic() - t0:.2f} s")
-            except Exception as e:  # noqa: BLE001 -- warmup only; never take the server down
-                logger.warning(f"prewarm: {n} tokens failed after {time.monotonic() - t0:.2f} s: {e}")
-                return
+        try:
+            for n in lens:
+                if n < 2:
+                    continue
+                ids = [1000 + (i * 7919) % 30000 for i in range(n)]  # spread ids, no long repeats
+                body = _json.dumps({"model": "prewarm", "prompt": ids, "max_tokens": 2, "temperature": 0}).encode()
+                req = urllib.request.Request(f"http://{target}:{port}/v1/completions", data=body,
+                                             headers={"Content-Type": "application/json"})
+                if api_key:
+                    req.add_header("Authorization", f"Bearer {api_key}")
+                t0 = time.monotonic()
+                try:
+                    with urllib.request.urlopen(req, timeout=600) as r:
+                        r.read()
+                    logger.info(f"prewarm: {n} tokens prefilled in {time.monotonic() - t0:.2f} s")
+                except Exception as e:  # noqa: BLE001 -- warmup only; never take the server down
+                    logger.warning(f"prewarm: {n} tokens failed after {time.monotonic() - t0:.2f} s: {e}")
+                    return
+        finally:
+            # /health and /v1/cache/status report "warming": true until here (router logs it, OpenFT shows a badge)
+            if _GLOBAL_STATE is not None:
+                _GLOBAL_STATE.prewarming = False
 
+    if _GLOBAL_STATE is not None:
+        _GLOBAL_STATE.prewarming = True
     threading.Thread(target=_run, daemon=True, name="freetoken-prewarm").start()
 
 
