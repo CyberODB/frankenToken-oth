@@ -115,11 +115,33 @@ class LinearStatePool:
             (n_layers, self._num_host_slots, local_conv_dim, group.conv_kernel_dim - 1),
             dtype=self._conv_dtype, **opts,
         )
+        # ROCm fork 2026-12-18: FREETOKEN_BANK_DTYPE = fp32 (default, exact) | bf16 (half) | int8 (quarter, one fp32
+        # scale per state row). Only the saved copy is rounded; the live state stays in ssm_dtype, so the rounding happens
+        # once per resume and does not build up while decoding. FREETOKEN_BANK_DUMP_DIR saves the first
+        # FREETOKEN_BANK_DUMP_MAX (default 4) archived states in full precision, for offline analysis.
+        self._bank_mode = os.environ.get("FREETOKEN_BANK_DTYPE", "fp32").strip().lower()
+        if self._bank_mode not in ("fp32", "bf16", "int8"):
+            raise ValueError(f"FREETOKEN_BANK_DTYPE must be fp32, bf16 or int8, got {self._bank_mode!r}")
+        rec_dtype = {"fp32": self._ssm_dtype, "bf16": torch.bfloat16, "int8": torch.int8}[self._bank_mode]
         self.host_recurrent_states = torch.zeros(
             (n_layers, self._num_host_slots, local_v_heads,
              group.key_head_dim, group.value_head_dim),
-            dtype=self._ssm_dtype, **opts,
+            dtype=rec_dtype, **opts,
         )
+        self.host_recurrent_scale: torch.Tensor | None = None
+        if self._bank_mode == "int8":
+            self.host_recurrent_scale = torch.zeros(
+                (n_layers, self._num_host_slots, local_v_heads, group.key_head_dim, 1),
+                dtype=torch.float32, **opts,
+            )
+        # Test aid: FREETOKEN_BANK_SIM_FILE names a text file read at each archive ("dtype=bf16|int8|fp32",
+        # "stride=N" lines). With an fp32 bank it applies that rounding to the saved copy (same error, no RAM saved),
+        # so all modes can be compared in one engine run without restarts.
+        self._sim_file = os.environ.get("FREETOKEN_BANK_SIM_FILE", "").strip()
+        self._sim_cache = (None, ("fp32", 1))
+        self._dump_dir = os.environ.get("FREETOKEN_BANK_DUMP_DIR", "").strip()
+        self._dump_max = int(os.environ.get("FREETOKEN_BANK_DUMP_MAX", "4"))
+        self._dumped = 0
         self.host_slot_states = {
             spec.name: torch.full(
                 (max(1, len(spec.layer_ids)), self._num_host_slots, *spec.shape),
@@ -248,6 +270,8 @@ class LinearStatePool:
             return 0
         per = self.host_conv_states[0].numel() * self.host_conv_states.element_size()
         per += self.host_recurrent_states[0].numel() * self.host_recurrent_states.element_size()
+        if self.host_recurrent_scale is not None:
+            per += self.host_recurrent_scale[0].numel() * self.host_recurrent_scale.element_size()
         for t in self.host_slot_states.values():
             per += t[0].numel() * t.element_size()
         return per
@@ -272,15 +296,78 @@ class LinearStatePool:
 
     def to_host(self, src: int, dst: int) -> None:
         """Archive a device checkpoint into a bank slot (D2H, async from pinned RAM)."""
+        if self._dump_dir and self._dumped < self._dump_max:
+            self._dump_state(src)
         self.host_conv_states[:, dst].copy_(self.conv_states[:, src], non_blocking=True)
-        self.host_recurrent_states[:, dst].copy_(self.recurrent_states[:, src], non_blocking=True)
+        sim = self.sim_settings()[0] if self._bank_mode == "fp32" else "fp32"
+        if self._bank_mode == "fp32" and sim != "fp32":
+            for layer in range(self.recurrent_states.shape[0]):
+                x = self.recurrent_states[layer, src].float()
+                if sim == "bf16":
+                    x = x.to(torch.bfloat16).float()
+                else:
+                    s = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) / 127.0
+                    x = torch.round(x / s).clamp_(-127, 127) * s
+                self.host_recurrent_states[layer, dst].copy_(x.to(self.host_recurrent_states.dtype), non_blocking=True)
+        elif self._bank_mode == "fp32":
+            self.host_recurrent_states[:, dst].copy_(self.recurrent_states[:, src], non_blocking=True)
+        else:
+            # one layer at a time: the rounded temp is ~2 MiB of VRAM, not a whole 60 MiB slot
+            for layer in range(self.recurrent_states.shape[0]):
+                x = self.recurrent_states[layer, src]
+                if self._bank_mode == "bf16":
+                    self.host_recurrent_states[layer, dst].copy_(x.to(torch.bfloat16), non_blocking=True)
+                else:
+                    s = x.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-30) / 127.0
+                    q = torch.round(x.float() / s).clamp_(-127, 127).to(torch.int8)
+                    self.host_recurrent_states[layer, dst].copy_(q, non_blocking=True)
+                    self.host_recurrent_scale[layer, dst].copy_(s, non_blocking=True)
         for name, t in self.host_slot_states.items():
             t[:, dst].copy_(self.slot_states[name][:, src], non_blocking=True)
+
+    def sim_settings(self) -> tuple[str, int]:
+        """(dtype, stride) from FREETOKEN_BANK_SIM_FILE, re-read when its mtime changes; ("fp32", 1) without it."""
+        if not self._sim_file:
+            return ("fp32", 1)
+        try:
+            mtime = os.path.getmtime(self._sim_file)
+        except OSError:
+            return ("fp32", 1)
+        if self._sim_cache[0] == mtime:
+            return self._sim_cache[1]
+        dtype, stride = "fp32", 1
+        with open(self._sim_file, "rb") as fh:
+            for line in fh.read().decode("utf-8", "replace").splitlines():
+                k, _, v = line.partition("=")
+                k, v = k.strip().lower(), v.strip().lower()
+                if k == "dtype" and v in ("fp32", "bf16", "int8"):
+                    dtype = v
+                elif k == "stride" and v.isdigit():
+                    stride = max(1, int(v))
+        self._sim_cache = (mtime, (dtype, stride))
+        import logging
+        logging.getLogger(__name__).warning(f"GDN bank sim: dtype={dtype} stride={stride} (from {self._sim_file})")
+        return self._sim_cache[1]
+
+    def _dump_state(self, src: int) -> None:
+        import time as _time
+        os.makedirs(self._dump_dir, exist_ok=True)
+        path = os.path.join(self._dump_dir, f"gdn-state-{_time.strftime('%Y%m%d-%H%M%S')}-{self._dumped}.pt")
+        torch.save({"recurrent": self.recurrent_states[:, src].detach().float().cpu(),
+                    "conv": self.conv_states[:, src].detach().float().cpu()}, path)
+        self._dumped += 1
 
     def from_host(self, src: int, dst: int) -> None:
         """Restore a bank checkpoint into a live device slot (H2D) -- the resume path."""
         self.conv_states[:, dst].copy_(self.host_conv_states[:, src], non_blocking=True)
-        self.recurrent_states[:, dst].copy_(self.host_recurrent_states[:, src], non_blocking=True)
+        if self._bank_mode == "int8":
+            for layer in range(self.recurrent_states.shape[0]):
+                q = self.host_recurrent_states[layer, src].to(self._device, non_blocking=True)
+                s = self.host_recurrent_scale[layer, src].to(self._device, non_blocking=True)
+                self.recurrent_states[layer, dst].copy_(q.float() * s)
+        else:
+            # bf16 -> fp32 conversion happens in the copy
+            self.recurrent_states[:, dst].copy_(self.host_recurrent_states[:, src], non_blocking=True)
         for name, t in self.host_slot_states.items():
             self.slot_states[name][:, dst].copy_(t[:, src], non_blocking=True)
 

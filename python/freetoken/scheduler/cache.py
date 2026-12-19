@@ -234,6 +234,15 @@ class CacheManager:
             logger.info_rank0(
                 f"GDN bank: boundary {length} not page aligned, cannot archive")
             return
+        # ROCm fork 2026-12-18: FREETOKEN_BANK_STRIDE=N keeps every Nth boundary only (N x the coverage per slot;
+        # a resume may re-read up to N-1 more chunks). Boundary number from length / chunk size (8192 default budget).
+        if not hasattr(self, "_bank_stride"):
+            self._bank_stride = max(1, int(os.environ.get("FREETOKEN_BANK_STRIDE", "1")))
+            self._bank_stride_chunk = max(64, int(os.environ.get("FREETOKEN_BANK_STRIDE_CHUNK", "8192")))
+        stride = max(self._bank_stride, pool.sim_settings()[1])
+        if stride > 1 and round(length / self._bank_stride_chunk) % stride != 0:
+            logger.info_rank0(f"GDN bank: boundary {length} skipped (stride {stride})")
+            return
         if pool.num_free_host_slots < 1:
             self.ensure_mamba_host_slots(1)   # the LRU boundary gives way to a fresher one
         if pool.num_free_host_slots < 1:
