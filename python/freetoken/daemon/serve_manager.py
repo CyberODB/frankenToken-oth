@@ -135,12 +135,44 @@ def build_serve_command(
             *([] if graph_bs.lower() == "auto" else ["--cuda-graph-max-bs", graph_bs]), *args]
     # Diagnostic 2026-11-03: FT_EXTRA_SERVE_ARGS (space-separated) goes last, so it overrides the app's flags
     argv += os.environ.get("FT_EXTRA_SERVE_ARGS", "").split()
+    argv += engine_file_args()
     log_path = os.path.join(log_dir, f"serve-{port}.log")
     return argv, log_path
 
 
+# ROCm fork 2026-12-19: FT_ENGINE_ENV_FILE names a JSON file the OpenFT UI writes (dev stack only). It is re-read at
+# every engine start, so a UI change needs an engine restart, not a daemon restart. Keys starting FREETOKEN_BANK_ or
+# FT_SCHED_ go into the engine's env; "mamba_host_slots" becomes --mamba-host-slots N, placed last so it wins.
+# Unset or unreadable file = no change. Undo: unset FT_ENGINE_ENV_FILE in the launcher.
+_ENGINE_ENV_PREFIXES = ("FREETOKEN_BANK_", "FT_SCHED_")
+
+
+def engine_file_settings() -> dict:
+    path = os.environ.get("FT_ENGINE_ENV_FILE", "")
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        import json
+        with open(path, "rb") as f:
+            data = json.loads(f.read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def engine_file_args() -> list[str]:
+    slots = engine_file_settings().get("mamba_host_slots")
+    try:
+        return ["--mamba-host-slots", str(int(slots))] if slots not in (None, "") else []
+    except (TypeError, ValueError):
+        return []
+
+
 def serve_env(api_key: str | None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
+    for k, v in engine_file_settings().items():
+        if isinstance(k, str) and k.startswith(_ENGINE_ENV_PREFIXES) and v is not None and str(v) != "":
+            env[k] = str(v)
     if api_key:
         env[API_KEY_ENV] = api_key
     return env
