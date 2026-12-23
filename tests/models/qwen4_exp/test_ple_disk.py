@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -163,6 +164,169 @@ def test_row_cache_keeps_nothing_from_a_failed_read(tmp_path):
     path.write_bytes(table.numpy().tobytes())
     ids = _embedding().row_ids(_meta([[3, 4, 5]], [[EOS, EOS]]))
     assert torch.equal(_fill(store, args, (EOS, EOS), [3, 4, 5]), table[ids.reshape(-1)].reshape(-1))
+
+
+class _RecordingStore:
+    """A PleStore that also keeps every token run it was asked to stage."""
+
+    def __init__(self, store):
+        self.store, self.runs, self.flush = store, [], store.flush
+
+    def stage(self, ctx, n, out):
+        self.runs.append(list((ctypes.c_int64 * (n + 2)).from_address(ctx)))
+        self.store.stage(ctx, n, out)
+
+    def cache_stats(self):
+        return self.store.cache_stats()
+
+
+def _host_table(store, args, ahead, *, image_token_id=None, max_tokens=64):
+    """The host half of a DiskRowTable, ordinary memory in place of the pinned buffers."""
+    from freetoken.models.qwen4_exp.ple_disk import DiskRowTable
+
+    table = DiskRowTable.__new__(DiskRowTable)
+    table._store, table._ahead = store, ahead
+    table._token_bytes = args.num_ngram_heads * args.ngram_head_dim
+    table._max_eager_tokens = max_tokens
+    table._worker = table._pending = None
+    table._failed = table._wait_sync = False
+    table.eos_token_id, table.image_token_id = EOS, image_token_id
+    table._eager_pinned = [torch.zeros(max_tokens * table._token_bytes, dtype=torch.uint8) for _ in range(2)]
+    table._eager_read = [SimpleNamespace(synchronize=lambda: None)] * 2
+    table._eager_slot = 0
+    return table
+
+
+def _drain(ahead):
+    ahead._worker.submit(lambda: None).result(timeout=20)
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_read_ahead_asks_for_what_the_next_chunk_stages(tmp_path, with_image):
+    from freetoken.core import SamplingParams
+    from freetoken.mm import MM_PAD_SHIFT_VALUE
+    from freetoken.models.qwen4_exp.ple_disk import RowReadAhead
+    from freetoken.scheduler.utils import PendingReq
+
+    from tests.scheduler.test_scheduler_chunked_prefill import CHUNK, _build_managers
+
+    main, _, args = _make_store(tmp_path)
+    second, _, _ = _make_store(tmp_path, write=False)
+    plain, _, _ = _make_store(tmp_path, write=False)
+    main, second = _RecordingStore(main), _RecordingStore(second)
+    ahead = RowReadAhead(second, args.num_ngram_heads * args.ngram_head_dim, piece_tokens=3)
+    table = _host_table(main, args, ahead, image_token_id=9 if with_image else None, max_tokens=CHUNK)
+
+    prompt = torch.randint(10, 400, (3 * CHUNK + 5,), generator=torch.Generator().manual_seed(3), dtype=torch.int32)
+    hashed = prompt.clone()
+    if with_image:  # pad ids across a chunk border, so they are in the tokens and in the two context ids
+        prompt[CHUNK - 2 : CHUNK + 3] = MM_PAD_SHIFT_VALUE + 12345
+        hashed[CHUNK - 2 : CHUNK + 3] = 9
+    cm, _tm, _dm, pm = _build_managers(num_pages=64)
+    pm.pending_list = [PendingReq(uid=1, input_ids=prompt, sampling_params=SamplingParams(max_tokens=4))]
+    asked, lengths = None, []
+    while pm.runnable:
+        batch = pm.schedule_next_batch(CHUNK)
+        cm.allocate_paged(batch.reqs)
+        batch.padded_reqs = batch.reqs
+        lo, hi = batch.reqs[0].cached_len, batch.reqs[0].device_len
+        lengths.append(hi - lo)
+        second.runs.clear()
+        with table.forward_host_ctx(batch, use_graph=False):
+            batch.reqs[0].complete_one()  # as the engine does while the worker reads
+            _drain(ahead)
+        staged = main.runs[-1]
+        assert asked == (None if lo == 0 else staged), "read ahead something else than the chunk staged"
+        window = hashed[max(lo - 2, 0) : lo].tolist() or [EOS, EOS]
+        want = _fill(plain, args, window, hashed[lo:hi].tolist())
+        assert torch.equal(table._eager_pinned[table._eager_slot][: want.numel()], want)
+        asked = [*second.runs[0][:2], *(t for run in second.runs for t in run[2:])] if second.runs else None
+    assert lengths == [CHUNK, CHUNK, CHUNK, 5]
+    assert asked is None, "nothing follows the last chunk"
+    ahead.close()
+
+
+def test_read_ahead_beside_the_real_fill_changes_no_bytes(tmp_path):
+    from freetoken.models.qwen4_exp.ple_disk import RowReadAhead
+
+    main, table, args = _make_store(tmp_path)
+    second, _, _ = _make_store(tmp_path, write=False)
+    ahead = RowReadAhead(second, args.num_ngram_heads * args.ngram_head_dim, piece_tokens=16)
+    emb = _embedding()
+    gen = torch.Generator().manual_seed(8)
+    for uid in range(6):
+        tokens = torch.randint(10, 400, (400,), generator=gen)
+        ahead.submit(uid, torch.cat((torch.tensor([EOS, EOS]), tokens)))
+        got = _fill(main, args, (EOS, EOS), tokens.tolist())
+        ids = emb.row_ids(_meta([tokens.tolist()], [[EOS, EOS]]))
+        assert torch.equal(got, table[ids.reshape(-1)].reshape(-1))
+    _drain(ahead)
+    assert not ahead._failed and ahead.cancel(5) in (None, (400, 400))
+    ahead.close()
+
+
+def test_read_ahead_cancel_stops_one_chat_only():
+    from freetoken.models.qwen4_exp.ple_disk import RowReadAhead
+
+    started, release, reads = threading.Event(), threading.Event(), []
+
+    def flush(_):
+        started.set()
+        assert release.wait(timeout=20)
+
+    store = SimpleNamespace(stage=lambda ctx, n, out: reads.append(n), flush=flush)
+    ahead = RowReadAhead(store, 1, piece_tokens=4)
+    ahead.submit(1, torch.arange(42))
+    ahead.submit(2, torch.arange(12))
+    assert started.wait(timeout=20)
+    assert ahead.cancel(1) == (0, 40)  # returns while the read is stuck
+    release.set()
+    _drain(ahead)
+    assert reads == [4, 4, 4, 2]  # one piece of chat 1, then all of chat 2
+    assert ahead.cancel(2) == (10, 10)
+    assert ahead.cancel(2) is None
+    ahead.close()
+
+
+def test_read_ahead_failure_leaves_the_fill_alone(tmp_path):
+    from freetoken.models.qwen4_exp.ple_disk import RowReadAhead
+
+    def broken(*_):
+        raise RuntimeError("disk gone")
+
+    main, _, args = _make_store(tmp_path)
+    ahead = RowReadAhead(SimpleNamespace(stage=broken, flush=broken), 1)
+    table = _host_table(main, args, ahead)
+    prompt = torch.arange(10, 30, dtype=torch.int32)
+    want = _fill(main, args, (EOS, EOS), prompt[:8].tolist())
+    for _ in range(2):  # the second time it is already off
+        req = SimpleNamespace(uid=1, input_ids=prompt[:8], prompt_ids=prompt, cached_len=0, device_len=8, extend_len=8)
+        batch = SimpleNamespace(is_prefill=True, is_decode=False, reqs=[req], padded_reqs=[req])
+        with table.forward_host_ctx(batch, use_graph=False):
+            _drain(ahead)
+        assert torch.equal(table._eager_pinned[table._eager_slot][: want.numel()], want)
+        assert ahead._failed and not table._failed
+    ahead.close()
+
+
+def test_read_ahead_switch(tmp_path, monkeypatch):
+    from freetoken.models.qwen4_exp import ple_disk
+
+    store, _, args = _make_store(tmp_path)
+    table = _host_table(SimpleNamespace(io_backend=lambda: "pread-pool x16, buffered 1/1 files"), args, None)
+    opened = []
+    make = lambda: opened.append(1) or store  # noqa: E731
+    monkeypatch.setattr(ple_disk.sys, "platform", "win32")
+    for off in (None, "", "0"):
+        monkeypatch.delenv(ple_disk._AHEAD_ENV, raising=False) if off is None else monkeypatch.setenv(ple_disk._AHEAD_ENV, off)
+        assert table._make_read_ahead(make) is None
+    monkeypatch.setenv(ple_disk._AHEAD_ENV, "1")
+    table._store = SimpleNamespace(io_backend=lambda: "pread-pool x16, O_DIRECT")
+    assert table._make_read_ahead(make) is None and not opened
+    table._store = SimpleNamespace(io_backend=lambda: "pread-pool x16, buffered 1/1 files")
+    ahead = table._make_read_ahead(make)
+    assert opened == [1]
+    ahead.close()
 
 
 def test_store_stages_bitwise_rows(tmp_path):

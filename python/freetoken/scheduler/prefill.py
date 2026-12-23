@@ -244,6 +244,8 @@ class PrefillAdder:
             sampling_params=pending_req.sampling_params,
             prompt_len=pending_req.input_len,
         )
+        if is_chunked:
+            req.prompt_ids = pending_req.input_ids
         req.mm_items = pending_req.mm_items
         req.mrope_positions_full = pending_req.mrope_positions_full
         req.mrope_delta = pending_req.mrope_delta

@@ -6,6 +6,8 @@ Hash windows are pure functions of ``req.input_ids`` + ``device_len`` (prefix hi
 from __future__ import annotations
 
 import os
+import sys
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -31,6 +33,7 @@ from .weight import (
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
 _CACHE_ENV = "FREETOKEN_PLE_CACHE_MB"  # RAM for rows already read, so re-read text skips the disk; 0 (default) = off
+_AHEAD_ENV = "FREETOKEN_PLE_READ_AHEAD"  # 1 = read a long prompt's next chunk while the GPU runs this one; 0 (default) = off
 
 logger = init_logger(__name__)
 
@@ -131,6 +134,64 @@ def resolve_row_source(model_path: str) -> PleRowSource:
     return source_from_safetensors(download_hf_weight(model_path))
 
 
+class _AheadJob:
+    def __init__(self, run: torch.Tensor) -> None:
+        self.run = run
+        self.tokens = run.numel() - 2
+        self.done = 0
+        self.stop = threading.Event()
+
+
+class RowReadAhead:
+    """Reads the rows a prompt's next chunk will need into the OS file cache, on a thread of its own.
+
+    The bytes go to a throwaway buffer: the chunk's own fill still reads every row, only faster, so a wrong guess, an
+    aborted chat or a failed read costs time and never a wrong row. ``store`` must not be shared with anyone: a store
+    has no locks, and this one is only called from the worker thread."""
+
+    def __init__(self, store, token_bytes: int, piece_tokens: int = 256) -> None:
+        self._store = store
+        self._piece = piece_tokens  # a cancel waits for nothing; at most this many tokens are still being read
+        self._scratch = torch.empty(piece_tokens * token_bytes, dtype=torch.uint8)
+        self._jobs: dict[int, _AheadJob] = {}
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-ahead")
+        self._failed = False
+
+    def submit(self, uid: int, run: torch.Tensor) -> None:
+        """``run``: two context ids, then the tokens (int64, not written to afterwards)."""
+        self.cancel(uid)
+        if self._failed or run.numel() <= 2:
+            return
+        # an aborted chat never comes back for its job
+        self._jobs = {k: job for k, job in self._jobs.items() if job.done < job.tokens}
+        job = self._jobs[uid] = _AheadJob(run)
+        self._worker.submit(self._read, job)
+
+    def cancel(self, uid: int) -> tuple[int, int] | None:
+        """Stop reading for ``uid``; returns (tokens read, tokens asked for), None if nothing was asked."""
+        job = self._jobs.pop(uid, None)
+        if job is None:
+            return None
+        job.stop.set()
+        return job.done, job.tokens
+
+    def close(self) -> None:
+        for job in self._jobs.values():
+            job.stop.set()
+        self._worker.shutdown(wait=False, cancel_futures=True)
+
+    def _read(self, job: _AheadJob) -> None:
+        try:
+            while job.done < job.tokens and not job.stop.is_set() and not self._failed:
+                n = min(self._piece, job.tokens - job.done)
+                self._store.stage(job.run.data_ptr() + 8 * job.done, n, self._scratch.data_ptr())
+                self._store.flush(0)
+                job.done += n
+        except Exception as e:
+            self._failed = True
+            logger.warning(f"PLE read-ahead failed and is now off, prompts still work: {e!r}")
+
+
 class DiskRowTable:
     """``PLETableBackend`` whose rows are read from disk per fill (--ple-backend disk)."""
 
@@ -164,7 +225,7 @@ class DiskRowTable:
             raise ValueError(
                 f"PLE row source holds {source.total_rows} rows but the hash addresses {need}; incomplete checkpoint?"
             )
-        self._store = PleStore(
+        store_args = dict(
             paths=list(source.paths),
             extent_file=list(source.extent_file),
             extent_base=list(source.extent_base),
@@ -177,10 +238,13 @@ class DiskRowTable:
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
         )
+        self._store = PleStore(**store_args)
         cache_mb = int(os.getenv(_CACHE_ENV, "").strip() or 0)
         cache_rows = self._store.set_cache_bytes(cache_mb << 20) if cache_mb > 0 else 0
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
+        self._max_eager_tokens = max_eager_tokens
+        self._ahead = self._make_read_ahead(lambda: PleStore(**store_args))
         # allocated up front: pinned alloc inside stream capture is illegal; one replay consumes it at a time
         self._graph_pinned = alloc_pinned_tensor(max_graph_rows * self._token_bytes, dtype=torch.uint8)
         self._graph_pinned.zero_()  # padded decode lanes read whatever sits here
@@ -213,7 +277,8 @@ class DiskRowTable:
         self._readback_event = torch.cuda.Event()
         sync = "wait-sync" if self._wait_sync else "launch-gating"
         cached = f", RAM cache {cache_mb} MB = {cache_rows:,} rows" if cache_rows else ""
-        logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}{cached}")
+        ahead = ", read-ahead on" if self._ahead is not None else ""
+        logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}{cached}{ahead}")
         self._worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-fill")
             if self._wait_sync and torch.version.hip is not None else None
@@ -259,6 +324,40 @@ class DiskRowTable:
         worker = getattr(self, "_worker", None)
         if worker is not None:
             worker.shutdown(wait=False)
+        ahead = getattr(self, "_ahead", None)
+        if ahead is not None:
+            ahead.close()
+
+    # ---------------- read-ahead of a long prompt's next chunk (off by default) ----------------
+
+    def _make_read_ahead(self, make_store) -> RowReadAhead | None:
+        if os.getenv(_AHEAD_ENV, "").strip() in ("", "0"):
+            return None
+        backend = self._store.io_backend()
+        if sys.platform != "win32" or "buffered" not in backend:
+            # direct reads skip the OS file cache, and off Windows the store drops its pages from it
+            logger.info_rank0(f"PLE read-ahead stays off: {backend} on {sys.platform} keeps no rows in the file cache")
+            return None
+        return RowReadAhead(make_store(), self._token_bytes)
+
+    def _cancel_read_ahead(self, batch: Batch) -> str:
+        """These chunks now read for themselves. Other chats' jobs go on: prompts can take turns."""
+        used = [got for req in batch.reqs if (got := self._ahead.cancel(getattr(req, "uid", None))) is not None]
+        if not used:
+            return ""
+        return f", read ahead {sum(done for done, _ in used):,} of {sum(asked for _, asked in used):,}"
+
+    def _submit_read_ahead(self, batch: Batch) -> None:
+        for req in batch.reqs:
+            ids = getattr(req, "prompt_ids", None)
+            if ids is None:  # only a chunk with more prompt behind it carries the whole prompt
+                continue
+            # built here and copied by cat: the forward moves the request's lengths on while the worker reads
+            start = req.device_len
+            self._ahead.submit(req.uid, torch.cat((
+                torch.tensor(self._ple_context(ids, start), dtype=torch.int64),
+                self._ple_ids(ids[start : start + self._max_eager_tokens]).to(torch.int64),
+            )))
 
     # ---------------- host side (engine thread, before the forward launches) ----------------
 
@@ -333,12 +432,16 @@ class DiskRowTable:
         from freetoken import prefill_prof
 
         laps = prefill_prof.Laps() if not batch.is_decode and prefill_prof.enabled() else None  # measurement, 2026-12-06
+        ahead = self._ahead is not None and batch.is_prefill
+        used = self._cancel_read_ahead(batch) if ahead else ""
         deferred = self.host_fill_batch(batch, use_graph)
+        if ahead:
+            self._submit_read_ahead(batch)
         if laps is not None:
             laps.lap("ple_disk_fill", sync=False)
             hits, misses = self._store.cache_stats()
             cached = f", {hits:,} row uses from RAM and {misses:,} rows read so far" if hits or misses else ""
-            laps.log(f"ple {sum(r.extend_len for r in batch.reqs)} tok{cached}")
+            laps.log(f"ple {sum(r.extend_len for r in batch.reqs)} tok{cached}{used}")
         if self._worker is not None:
             try:
                 yield
