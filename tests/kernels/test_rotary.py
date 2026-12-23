@@ -179,7 +179,8 @@ def test_yarn_table_covers_the_extended_context():
 
     longer = get_rope(head_dim=64, rotary_dim=64, max_position=512, base=10000.0, rope_scaling=_yarn(4.0, 64))
     assert longer._cos_sin_cache.shape == (512, 64)
-    torch.testing.assert_close(longer._cos_sin_cache[:256], rope._cos_sin_cache, rtol=0, atol=0)
+    # vectorised cos/sin can round the last bit differently at another table length
+    torch.testing.assert_close(longer._cos_sin_cache[:256], rope._cos_sin_cache, rtol=0, atol=1e-6)
 
 
 def test_one_table_serves_every_rope_of_the_same_frequencies():

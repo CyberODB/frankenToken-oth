@@ -61,6 +61,7 @@ def test_iter_weight_files_reads_shards_from_an_indexed_subdirectory(tmp_path):
 def test_iter_weight_files_lets_the_index_decide_which_shards_load(tmp_path):
     """The index is authoritative: it may name root and subdirectory shards; an unlisted root file is not loaded."""
     import json
+    import os
     from freetoken.models.loader import iter_weight_files
 
     root = tmp_path / "model-00001-of-00002.safetensors"
@@ -82,7 +83,7 @@ def test_iter_weight_files_lets_the_index_decide_which_shards_load(tmp_path):
 
     files = iter_weight_files(str(tmp_path))
 
-    assert files == [str(root), str(sub / "model-00002-of-00002.safetensors")]
+    assert [os.path.normpath(f) for f in files] == [str(root), str(sub / "model-00002-of-00002.safetensors")]
 
 
 def test_iter_weight_files_falls_back_to_root_shards_without_an_index(tmp_path):

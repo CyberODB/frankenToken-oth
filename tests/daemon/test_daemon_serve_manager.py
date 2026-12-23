@@ -768,7 +768,8 @@ def test_api_key_is_serve_config_kept_owner_only_and_readopted(tmp_path):
     with pytest.raises(Conflict):
         mgr.start("m", 1919, [], "k2")
     assert store.load().api_key == "k1"
-    assert os.stat(store.path).st_mode & 0o777 == 0o600
+    if os.name != "nt":  # Windows has no Unix modes
+        assert os.stat(store.path).st_mode & 0o777 == 0o600
 
     adopted = FakeChild(4242, adopted=True)
     fresh = ServeManager(

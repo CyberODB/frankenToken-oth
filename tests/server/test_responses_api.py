@@ -812,8 +812,8 @@ def test_route_stream_error_emits_failed_event():
 # --------------------------------------------------------------------------- #
 # Truncation: finish_reason "length" -> incomplete
 # --------------------------------------------------------------------------- #
-def test_default_max_output_tokens_is_large():
-    assert RP.DEFAULT_MAX_OUTPUT_TOKENS >= 32768
+def test_default_max_output_tokens_does_not_hold_a_slot_for_minutes():
+    assert RP.DEFAULT_MAX_OUTPUT_TOKENS == 8192
 
 
 def test_build_response_length_truncation_is_incomplete():
