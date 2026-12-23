@@ -109,7 +109,8 @@ def test_media_domain_allowlist():
 def test_local_media_requires_allowlisted_root(tmp_path):
     img = tmp_path / "img.png"
     img.write_bytes(b"fakepng")
-    url = f"file://{img}"
+    url = img.as_uri()
+    url_path = url.removeprefix("file://")
 
     # gate off (default): rejected
     with pytest.raises(ValueError, match="allowed-local-media-path"):
@@ -121,11 +122,11 @@ def test_local_media_requires_allowlisted_root(tmp_path):
 
     # RFC 8089 local authority refers to the same file as file:///... .
     for authority in ("localhost", "LOCALHOST", "localhost."):
-        local_url = f"file://{authority}{img}"
+        local_url = f"file://{authority}{url_path}"
         assert asyncio.run(fetch_image_bytes([{"kind": "url", "data": local_url}], config)) == [b"fakepng"]
 
     # Non-local authorities must not be interpreted as filesystem paths.
-    remote_url = f"file://remote.invalid{img}"
+    remote_url = f"file://remote.invalid{url_path}"
     with pytest.raises(ValueError, match="no host or use localhost"):
         asyncio.run(fetch_image_bytes([{"kind": "url", "data": remote_url}], config))
 

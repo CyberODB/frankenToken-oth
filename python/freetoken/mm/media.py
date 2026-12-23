@@ -91,9 +91,9 @@ async def fetch_image_bytes(refs: list[dict[str, Any]], config: ServerArgs) -> l
             elif data.startswith("data:"):
                 out.append(base64.b64decode(data.split(",", 1)[1]))
             elif data.startswith(("http://", "https://")):
+                _check_media_domain(data, config)
                 import httpx
 
-                _check_media_domain(data, config)
                 # redirect targets are not re-checked against the allowlist
                 async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
                     resp = await client.get(data)
