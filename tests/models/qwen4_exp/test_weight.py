@@ -24,7 +24,8 @@ from freetoken.models.qwen4_exp.weight import (
     nvfp4_expert_spec,
 )
 from freetoken.models.register import get_model_spec
-from freetoken.moe.host_banks import HostBank, read_range_into
+from freetoken.models.weight import _read_shard_odirect_parallel
+from freetoken.moe.host_banks import HostBank, read_file_into, read_range_into
 
 from .common import LM, RADIXARK_NVFP4, hf_config, install_quant_config, meta_state_dict, mixed_precision_quant
 
@@ -464,6 +465,15 @@ def test_read_range_into_is_chunk_and_thread_safe(blob):
     assert bytes(view[1024:1024 + 4_000_000]) == data[2239:2239 + 4_000_000]
 
 
+def test_whole_file_readers_match_the_file(blob):
+    path, data = blob
+    assert bytes(_read_shard_odirect_parallel(path, 8, 64 << 10)[:len(data)]) == data
+    bank = HostBank((6_000_000,), torch.uint8)
+    view = bank.memoryview()
+    assert read_file_into(view, path, chunk=64 << 10) == len(data)
+    assert bytes(view[:len(data)]) == data
+
+
 def test_read_range_into_rejects_a_short_destination(blob):
     path, _data = blob
     bank = HostBank((1024,), torch.uint8)
@@ -494,7 +504,8 @@ def test_every_registry_architecture_is_claimed_by_an_aot_entry():
     claimed = {m.architecture for m in SUPPORTED_MODELS}
     claimed |= {a for m in SUPPORTED_MODELS for a in m.arch_aliases}
     assert "Qwen4ExpForConditionalGeneration" in claimed
-    assert set(_MODEL_REGISTRY) - claimed == set()
+    # LFM2 is GGUF-only here and compiles its kernels on first use
+    assert set(_MODEL_REGISTRY) - claimed == {"Lfm2GGUFForCausalLM", "Lfm2MoeGGUFForCausalLM"}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")

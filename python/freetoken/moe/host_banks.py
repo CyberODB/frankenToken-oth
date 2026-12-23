@@ -31,6 +31,7 @@ from enum import Enum
 import torch
 
 from freetoken.utils import init_logger
+from freetoken.utils.direct_read import DirectReader, drop_file_cache
 
 logger = init_logger(__name__)
 
@@ -564,40 +565,32 @@ def read_file_into(buf: memoryview | mmap.mmap, path: str, *, workers: int = 8,
     (page-aligned). Returns the file size. The buffer must be >= the rounded-up file size."""
     size = os.path.getsize(path)
     if drop_cache:
-        try:
-            fd0 = os.open(path, os.O_RDONLY)
-            os.posix_fadvise(fd0, 0, 0, os.POSIX_FADV_DONTNEED)
-            os.close(fd0)
-        except OSError:
-            pass
+        drop_file_cache(path)
     mv = buf if isinstance(buf, memoryview) else memoryview(buf)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     offs = list(range(0, size, chunk))
 
-    def rd(o):
-        want = min(chunk, len(mv) - o)
-        want = min(want, ((size - o + _BLK - 1) // _BLK) * _BLK)
-        os.preadv(fd, [mv[o:o + want]], o)
+    with DirectReader(path) as reader:
+        def rd(o):
+            want = min(chunk, len(mv) - o)
+            want = min(want, ((size - o + _BLK - 1) // _BLK) * _BLK)
+            reader.read_into(mv[o:o + want], o)
 
-    try:
         if len(offs) <= 1:
             for o in offs:
                 rd(o)
         else:
             with ThreadPoolExecutor(workers) as ex:
                 list(ex.map(rd, offs))
-    finally:
-        os.close(fd)
     return size
 
 
-def _preadv_all(fd: int, dst: memoryview, offset: int, need: int) -> None:
-    """preadv into ``dst`` until ``need`` bytes have landed; O_DIRECT may return a short count."""
+def _read_all(reader: DirectReader, dst: memoryview, offset: int, need: int) -> None:
+    """Read into ``dst`` until ``need`` bytes have landed; O_DIRECT may return a short count."""
     done = 0
     while done < need:
         if done % _BLK:  # a continuation read has to stay block-aligned on both sides
             raise OSError(f"unaligned short O_DIRECT read: {done} of {need} bytes at {offset}")
-        got = os.preadv(fd, [dst[done:]], offset + done)
+        got = reader.read_into(dst[done:], offset + done)
         if got <= 0:
             raise OSError(f"short O_DIRECT read: {done} of {need} bytes at {offset}")
         done += got
@@ -615,20 +608,14 @@ def read_range_into(buf: memoryview | mmap.mmap, path: str, *, file_offset: int,
         raise ValueError(f"destination holds {len(mv)} bytes, need {dest_offset + nbytes}")
     base = ctypes.addressof(ctypes.c_char.from_buffer(mv))
     if drop_cache:
-        try:
-            fd0 = os.open(path, os.O_RDONLY)
-            os.posix_fadvise(fd0, file_offset, nbytes, os.POSIX_FADV_DONTNEED)
-            os.close(fd0)
-        except OSError:
-            pass
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        drop_file_cache(path, file_offset, nbytes)
     scratch = threading.local()
 
-    def rd(i: int) -> None:
+    def rd(reader: DirectReader, i: int) -> None:
         n = min(chunk, nbytes - i)
         src, dst = file_offset + i, dest_offset + i
         if src % _BLK == 0 and (base + dst) % _BLK == 0 and n % _BLK == 0:
-            _preadv_all(fd, mv[dst:dst + n], src, n)
+            _read_all(reader, mv[dst:dst + n], src, n)
             return
         head = src % _BLK
         span = ((head + n + _BLK - 1) // _BLK) * _BLK
@@ -636,19 +623,17 @@ def read_range_into(buf: memoryview | mmap.mmap, path: str, *, file_offset: int,
         if bounce is None or len(bounce) < span:
             bounce = scratch.buf = mmap.mmap(-1, span)  # anonymous mmaps are page-aligned
         bmv = memoryview(bounce)
-        _preadv_all(fd, bmv[:span], src - head, head + n)
+        _read_all(reader, bmv[:span], src - head, head + n)
         mv[dst:dst + n] = bmv[head:head + n]
 
-    try:
-        offs = list(range(0, nbytes, chunk))
+    offs = list(range(0, nbytes, chunk))
+    with DirectReader(path) as reader:
         if len(offs) <= 1:
             for o in offs:
-                rd(o)
+                rd(reader, o)
         else:
             with ThreadPoolExecutor(workers) as ex:
-                list(ex.map(rd, offs))
-    finally:
-        os.close(fd)
+                list(ex.map(lambda o: rd(reader, o), offs))
     return nbytes
 
 

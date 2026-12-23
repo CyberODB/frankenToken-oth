@@ -23,6 +23,7 @@ from typing import Callable, Iterator, Tuple
 
 import torch
 from freetoken.utils import cached_load_hf_config
+from freetoken.utils.direct_read import DirectReader, drop_file_cache
 
 from .register import _load_attr, get_model_spec
 
@@ -45,23 +46,20 @@ def _read_shard_odirect_parallel(path: str, workers: int, chunk: int) -> mmap.mm
     asize = ((size + _ODIRECT_BLK - 1) // _ODIRECT_BLK) * _ODIRECT_BLK
     buf = mmap.mmap(-1, asize)
     mv = memoryview(buf)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     offs = list(range(0, size, chunk))
 
-    def rd(o):
-        want = min(chunk, asize - o)
-        want = min(want, ((size - o + _ODIRECT_BLK - 1) // _ODIRECT_BLK) * _ODIRECT_BLK)
-        os.preadv(fd, [mv[o:o + want]], o)
+    with DirectReader(path) as reader:
+        def rd(o):
+            want = min(chunk, asize - o)
+            want = min(want, ((size - o + _ODIRECT_BLK - 1) // _ODIRECT_BLK) * _ODIRECT_BLK)
+            reader.read_into(mv[o:o + want], o)
 
-    try:
         if len(offs) <= 1:
             for o in offs:
                 rd(o)
         else:
             with ThreadPoolExecutor(workers) as ex:
                 list(ex.map(rd, offs))
-    finally:
-        os.close(fd)
     return buf
 
 
@@ -107,12 +105,7 @@ def iter_expert_tensors_parallel(
             for shard in shard_list:
                 path = os.path.join(model_path, shard)
                 if drop_cache:
-                    try:
-                        fd = os.open(path, os.O_RDONLY)
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                        os.close(fd)
-                    except OSError:
-                        pass
+                    drop_file_cache(path)
                 buf = _read_shard_odirect_parallel(path, workers, chunk)  # overlaps placement
                 n = struct.unpack("<Q", bytes(buf[:8]))[0]
                 hdr = json.loads(bytes(buf[8:8 + n]))

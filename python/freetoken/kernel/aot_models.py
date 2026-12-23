@@ -218,6 +218,8 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         moe_intermediate_size=512,
         expert_formats=("bf16", "fp8_block", *_NVFP4_FORMATS),
         aliases=("Qwen/Qwen4-35B-A3B-FP8", "RadixArk/Qwen4-35B-A3B-NVFP4"),
+        # GGUF expert rows differ per layer and reach the fused copy as runtime sizes
+        arch_aliases=("Qwen4MoeGGUFForCausalLM",),
     ),
     AotModel(
         name="google/gemma-4-26B-A4B-it",
