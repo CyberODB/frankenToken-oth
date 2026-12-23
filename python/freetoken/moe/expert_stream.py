@@ -10,6 +10,8 @@ Two switches, both off by default, both only touch layers that ``--moe-cpu-layer
   which counts as available RAM and is dropped when something else needs it. Decode misses still read the views.
 * ``FREETOKEN_EXPERT_PREFILL_HITS=1``: a whole-layer prefill copies the experts that already sit in GPU slots from there and moves only the
   others from the host. Works with and without the file views.
+* ``FREETOKEN_EXPERT_PREFILL_ROUTED=1``: a prefill of an unpinned layer copies only the experts some token of the chunk picked. Needs several
+  slot pools; the rows of the other experts keep stale bytes, which no kernel reads. Off or one pool: the whole layer, as before.
 
 Pages decode touches do count as used RAM, so a watcher drops them from the working set (they become standby cache) when available RAM is
 under ``FREETOKEN_EXPERT_STREAM_FREE_GB`` (default 3). ``FREETOKEN_EXPERT_STREAM_THREADS`` (8) and ``FREETOKEN_EXPERT_STREAM_RING_MB`` (128) size the reads.
@@ -47,6 +49,10 @@ def enabled() -> bool:
 
 def prefill_hits_enabled() -> bool:
     return os.environ.get("FREETOKEN_EXPERT_PREFILL_HITS", "").strip().lower() in _ON
+
+
+def prefill_routed_enabled() -> bool:
+    return os.environ.get("FREETOKEN_EXPERT_PREFILL_ROUTED", "").strip().lower() in _ON
 
 
 def register_view(tensor: torch.Tensor, path: str, offset: int) -> None:
@@ -220,28 +226,56 @@ class _Ring:
 
 _ring: _Ring | None = None
 
+_UNPICKED = -2  # in the slot row of a layer: no token of this chunk routes there (-1: routed, but in no slot)
+
+
+def _routed_slots(slot_row: torch.Tensor, topk_ids: torch.Tensor, with_next: bool) -> torch.Tensor:
+    """``slot_row`` (expert -> slot or -1) with ``_UNPICKED`` for every expert ``topk_ids`` does not route to.
+
+    A -1 route counts as expert 0, the row the float kernels read for it. ``with_next`` also keeps the expert after each routed one:
+    in layouts with padding, MMQ reads past the end of a row into the next."""
+    picked = torch.zeros_like(slot_row, dtype=torch.bool)
+    picked[topk_ids.reshape(-1).long().clamp_min(0)] = True
+    if with_next:
+        picked[1:] |= picked[:-1].clone()
+    return torch.where(picked, slot_row, _UNPICKED)
+
 
 def prefill_copy(cache, layer_id: int) -> bool:
     """Fill staging buffer 0 with ``layer_id``'s experts (row == expert id). False: neither switch applies, do the plain copy.
 
     Call after ``materialize_layer``: with several pools it has dropped every slot the staging buffer overlaps, so a slot that is still
-    mapped holds that expert's bytes. With one pool it maps the staging rows themselves, so hits are not usable there."""
+    mapped holds that expert's bytes. With one pool it maps the staging rows themselves, so hits are not usable there, and neither is
+    leaving out the experts ``cache.prefill_routes`` (this chunk's routing ids, None = copy all) does not name: a slot would claim them."""
     import numpy as np
 
     from freetoken.moe.offload_cache import _SMALL_BANK_FEAT_BYTES
+    from freetoken.prefill_prof import prefill_profiler
 
     global _ring
     hits_on = prefill_hits_enabled() and len(cache.pool_sizes) > 1 and cache._copy_fused_ok
     sources = [_views.get(per_layer[layer_id].data_ptr()) for per_layer, _ in cache.banks]
-    if not hits_on and not any(sources):
+    routes, cache.prefill_routes = cache.prefill_routes, None
+    if len(cache.pool_sizes) < 2:
+        routes = None
+    if not hits_on and not any(sources) and routes is None:
         return False
     E, layout = cache.num_experts, cache.layer_layout[layer_id]
     misses = everything = [(0, E)]
-    if hits_on and cache._gather_feat_bytes[layout] is not None:
-        slots = cache.slot_for_id[layer_id].cpu().numpy()
-        hit = np.nonzero(slots >= 0)[0]
-        cache.prefill_hit_rows += len(hit)
-        cache.prefill_total_rows += E
+    hits_on = hits_on and cache._gather_feat_bytes[layout] is not None
+    if hits_on or routes is not None:
+        slots = cache.slot_for_id[layer_id]
+        if routes is not None:
+            slots = _routed_slots(slots, routes, any(cache._pad_bytes[layout]))
+        slots = slots.cpu().numpy()
+        wanted = slots != _UNPICKED
+        hit = np.nonzero(slots >= 0)[0] if hits_on else np.empty(0, dtype=np.int64)
+        misses = _runs(np.nonzero(wanted & (slots < 0) if hits_on else wanted)[0])
+        if hits_on:
+            cache.prefill_hit_rows += len(hit)
+            cache.prefill_total_rows += int(wanted.sum())
+        if routes is not None:
+            cache.count_routed_prefill(routes.shape[0], int(wanted.sum()), int(wanted.sum()) - len(hit))
         if len(hit):
             from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
 
@@ -255,13 +289,13 @@ def prefill_copy(cache, layer_id: int) -> bool:
                 torch.tensor([len(hit)], dtype=torch.int64, device=cache.device),
                 blocks_per_bank=64,
             )
-            misses = _runs(np.nonzero(slots < 0)[0])
     jobs = []
     for (per_layer, _), view, source, feat in zip(cache.banks, cache.stage_views(layer_id, 0), sources, cache._row_bytes[layout]):
         if feat == 0:
             continue
         # the GPU-side gather skips small banks, so those always come whole from the host
         runs = everything if feat < _SMALL_BANK_FEAT_BYTES else misses
+        prefill_profiler.bytes += feat * sum(b - a for a, b in runs)
         if source is None:
             for a, b in runs:
                 view[a:b].copy_(per_layer[layer_id][a:b])

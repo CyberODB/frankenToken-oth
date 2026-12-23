@@ -127,6 +127,44 @@ def _decode_batch(history, token):
     )
 
 
+@pytest.mark.parametrize("cache_rows", [16, 100_000])  # constant eviction, and everything fits
+def test_row_cache_serves_the_same_bytes(tmp_path, cache_rows):
+    plain, _, args = _make_store(tmp_path)
+    cached, _, _ = _make_store(tmp_path, write=False)
+    assert 0 < cached.set_cache_bytes(cache_rows * (args.ngram_head_dim + 12)) <= cache_rows
+    gen = torch.Generator().manual_seed(1)
+    texts = [torch.randint(3, 40, (200,), generator=gen).tolist() for _ in range(4)]
+    for i in (0, 1, 0, 2, 3, 1, 0, 0):
+        assert torch.equal(_fill(cached, args, (EOS, EOS), texts[i]), _fill(plain, args, (EOS, EOS), texts[i]))
+    assert plain.cache_stats() == (0, 0)
+
+    hits, misses = cached.cache_stats()
+    _fill(cached, args, (EOS, EOS), texts[0])
+    again_hits, again_misses = cached.cache_stats()
+    if cache_rows > 16:
+        assert (again_hits - hits, again_misses) == (200 * args.num_ngram_heads, misses)
+    else:
+        assert again_misses > misses
+    cached.set_cache_bytes(0)
+    assert torch.equal(_fill(cached, args, (EOS, EOS), texts[0]), _fill(plain, args, (EOS, EOS), texts[0]))
+    assert cached.cache_stats() == (0, 0)
+
+
+def test_row_cache_keeps_nothing_from_a_failed_read(tmp_path):
+    store, table, args = _make_store(tmp_path)
+    store.set_cache_bytes(1 << 20)
+    path = tmp_path / "ple-table.bin"
+    try:
+        path.write_bytes(b"")
+    except OSError:
+        pytest.skip("the open store locks the file")
+    with pytest.raises(RuntimeError):
+        _fill(store, args, (EOS, EOS), [3, 4, 5])
+    path.write_bytes(table.numpy().tobytes())
+    ids = _embedding().row_ids(_meta([[3, 4, 5]], [[EOS, EOS]]))
+    assert torch.equal(_fill(store, args, (EOS, EOS), [3, 4, 5]), table[ids.reshape(-1)].reshape(-1))
+
+
 def test_store_stages_bitwise_rows(tmp_path):
     store, table, args = _make_store(tmp_path)
     emb = _embedding()

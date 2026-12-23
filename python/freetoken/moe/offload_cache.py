@@ -381,6 +381,9 @@ class OffloadMoeCache:
         self._batch_memcpy = None
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        # FREETOKEN_EXPERT_PREFILL_ROUTED: the routing ids of the layer materialize_layer just staged, for copy_missing to use once; None copies the whole layer
+        self.prefill_routes: torch.Tensor | None = None
+        self.routed_prefill: dict[int, list[int]] = {}  # chunk size bucket -> [layer copies, experts picked, experts from the host]
         self._slice_pools()
 
     def _pool_layout(self, pool: int) -> int:
@@ -1323,7 +1326,14 @@ class OffloadMoeCache:
 
         self._pending_src_layer = layer_id
         self._pending_whole_layer = True
+        self.prefill_routes = None
         materialize_layer(self, layer_id)
+
+    def count_routed_prefill(self, tokens: int, picked: int, from_host: int) -> None:
+        bucket = next((b for b in (256, 1024, 2048, 4096) if tokens <= b), 8192)
+        row = self.routed_prefill.setdefault(bucket, [0, 0, 0])
+        for i, n in enumerate((1, picked, from_host)):
+            row[i] += n
 
     def reset(self) -> None:
         from freetoken.moe.offload_kernels import reset_cache
@@ -1336,6 +1346,7 @@ class OffloadMoeCache:
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        self.routed_prefill = {}
         self.lru_stats.zero_()
         self.stat_missing.zero_()
         self.stat_active.zero_()
@@ -1406,6 +1417,9 @@ class OffloadMoeCache:
             parts.append(f"cpu-only {_layers(len(cpu_only))}")
         if parts and self.prefill_hit_rows:
             parts.append(f"prefill experts taken from the GPU so far {self.prefill_hit_rows}/{self.prefill_total_rows}")
+        if parts and self.routed_prefill:
+            sizes = ", ".join(f"<={b} tok {p / n:.0f} picked {h / n:.0f} from host" for b, (n, p, h) in sorted(self.routed_prefill.items()))
+            parts.append(f"routed prefill per layer of {self.num_experts} experts: {sizes}")
         return "MoE decode, " + "; ".join(parts) if parts else None
 
     def decode_miss_stats_per_layer(self) -> dict:
@@ -1497,10 +1511,11 @@ class OffloadMoeCache:
             from freetoken.moe import expert_stream
             from freetoken.prefill_prof import prefill_profiler
 
-            with prefill_profiler.section("pageable_copy", sum(b[0][layer_id].nbytes for b in self.banks) if prefill_profiler.on else 0):
+            with prefill_profiler.section("pageable_copy"):  # prefill_profiler.bytes: what came from the host, not what a GPU slot supplied
                 if not expert_stream.prefill_copy(self, layer_id):
                     for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
                         view.copy_(per_layer[layer_id])
+                        prefill_profiler.bytes += per_layer[layer_id].nbytes
             return
         # materialize stages rows of staging buffer 0; ensure stages slots local to the layer's pool
         whole = self._pending_whole_layer

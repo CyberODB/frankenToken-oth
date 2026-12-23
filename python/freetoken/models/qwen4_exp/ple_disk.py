@@ -30,6 +30,7 @@ from .weight import (
 
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
+_CACHE_ENV = "FREETOKEN_PLE_CACHE_MB"  # RAM for rows already read, so re-read text skips the disk; 0 (default) = off
 
 logger = init_logger(__name__)
 
@@ -176,6 +177,8 @@ class DiskRowTable:
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
         )
+        cache_mb = int(os.getenv(_CACHE_ENV, "").strip() or 0)
+        cache_rows = self._store.set_cache_bytes(cache_mb << 20) if cache_mb > 0 else 0
         self._device = torch.device("cuda", torch.cuda.current_device())
         self._token_bytes = self.heads * self._row_bytes
         # allocated up front: pinned alloc inside stream capture is illegal; one replay consumes it at a time
@@ -209,7 +212,8 @@ class DiskRowTable:
         self._token_readback = alloc_pinned_tensor(max_graph_rows, dtype=torch.int32)
         self._readback_event = torch.cuda.Event()
         sync = "wait-sync" if self._wait_sync else "launch-gating"
-        logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}")
+        cached = f", RAM cache {cache_mb} MB = {cache_rows:,} rows" if cache_rows else ""
+        logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}{cached}")
         self._worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-fill")
             if self._wait_sync and torch.version.hip is not None else None
@@ -332,7 +336,9 @@ class DiskRowTable:
         deferred = self.host_fill_batch(batch, use_graph)
         if laps is not None:
             laps.lap("ple_disk_fill", sync=False)
-            laps.log(f"ple {sum(r.extend_len for r in batch.reqs)} tok")
+            hits, misses = self._store.cache_stats()
+            cached = f", {hits:,} row uses from RAM and {misses:,} rows read so far" if hits or misses else ""
+            laps.log(f"ple {sum(r.extend_len for r in batch.reqs)} tok{cached}")
         if self._worker is not None:
             try:
                 yield

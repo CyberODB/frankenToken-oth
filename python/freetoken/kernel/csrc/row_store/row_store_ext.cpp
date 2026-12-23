@@ -672,6 +672,59 @@ int64_t pos_mod(int64_t v, int64_t m) {
   return r < 0 ? r + m : r;
 }
 
+// Rows kept in RAM: 8-way sets in flat arrays, the least recently used row of a set makes room.
+class RowCache {
+ public:
+  RowCache(int64_t bytes, int64_t row_bytes)
+      : row_bytes_((size_t)row_bytes),
+        sets_((size_t)bytes / (kWays * (row_bytes_ + sizeof(int64_t) + sizeof(uint32_t)))),
+        ids_(sets_ * kWays, -1),
+        used_(sets_ * kWays, 0),
+        rows_(new uint8_t[sets_ * kWays * row_bytes_]) {}
+
+  int64_t capacity() const { return (int64_t)(sets_ * kWays); }
+
+  const uint8_t *find(int64_t row_id) {
+    const size_t first = first_way(row_id);
+    for (size_t i = first; i < first + kWays; i++) {
+      if (ids_[i] == row_id) {
+        used_[i] = ++clock_;
+        return rows_.get() + i * row_bytes_;
+      }
+    }
+    return nullptr;
+  }
+
+  void insert(int64_t row_id, const uint8_t *row) {
+    const size_t first = first_way(row_id);
+    size_t at = first;
+    for (size_t i = first; i < first + kWays; i++) {
+      if (ids_[i] == row_id || ids_[i] < 0) {
+        at = i;
+        break;
+      }
+      // ages, not stamps, so a wrapped clock costs a poor choice at most
+      if (clock_ - used_[i] > clock_ - used_[at]) at = i;
+    }
+    std::memcpy(rows_.get() + at * row_bytes_, row, row_bytes_);
+    ids_[at] = row_id;
+    used_[at] = ++clock_;
+  }
+
+ private:
+  static constexpr size_t kWays = 8;
+
+  size_t first_way(int64_t row_id) const {
+    return (size_t)(((uint64_t)row_id * 0x9E3779B97F4A7C15ull) >> 24) % sets_ * kWays;
+  }
+
+  size_t row_bytes_, sets_;
+  std::vector<int64_t> ids_;
+  std::vector<uint32_t> used_;
+  std::unique_ptr<uint8_t[]> rows_;
+  uint32_t clock_ = 0;
+};
+
 class RowStore {
   struct Extent {
     const TableFile *file;
@@ -718,6 +771,20 @@ class RowStore {
   int64_t row_bytes() const { return row_bytes_; }
   int64_t total_rows() const { return (int64_t)extents_.size() * rows_per_extent_; }
 
+  // Keep up to `bytes` of read rows in RAM (0 = none); drops what was kept. Returns the rows that fit.
+  int64_t set_cache_bytes(int64_t bytes) {
+    cache_.reset();
+    cache_hits_ = cache_misses_ = 0;
+    if (bytes <= 0) return 0;
+    auto cache = std::make_unique<RowCache>(bytes, row_bytes_);
+    if (cache->capacity() == 0) return 0;
+    cache_ = std::move(cache);
+    return cache_->capacity();
+  }
+
+  // Row uses served from RAM, and rows queued for a read, since set_cache_bytes.
+  std::pair<int64_t, int64_t> cache_stats() const { return {cache_hits_, cache_misses_}; }
+
   // Queue n row ids (int64 at rows_addr); row i lands at staging_addr + i * dst_stride
   // (dst_stride = 0 packs rows back to back). Out-of-range ids throw before any I/O is
   // issued. No I/O until flush().
@@ -754,6 +821,13 @@ class RowStore {
  protected:
   // Queue dst on this fill's pending batch; duplicate rows fan out from one read.
   void request_row(int64_t row_id, uint8_t *dst) {
+    if (cache_) {
+      if (const uint8_t *row = cache_->find(row_id)) {
+        std::memcpy(dst, row, row_bytes_);
+        cache_hits_++;
+        return;
+      }
+    }
     auto pit = pending_index_.find(row_id);
     if (pit != pending_index_.end()) {
       pending_[pit->second].dsts.push_back(dst);
@@ -761,7 +835,8 @@ class RowStore {
     }
     const Extent &ext = extents_[row_id / rows_per_extent_];
     const int64_t off = ext.base + (row_id % rows_per_extent_) * row_stride_;
-    Pending p{ext.file, off, row_bytes_, 0, {dst}};
+    if (cache_) cache_misses_++;
+    Pending p{ext.file, row_id, off, row_bytes_, 0, {dst}};
     if (ext.file->direct_io()) {
       // full aligned span even past EOF; truncating would break direct-I/O alignment
       p.read_off = off & ~(kPage - 1);
@@ -775,6 +850,7 @@ class RowStore {
  private:
   struct Pending {
     const TableFile *file;
+    int64_t row_id;
     int64_t read_off;
     int64_t read_len;
     int64_t row_off;  // row payload start inside the read buffer
@@ -809,6 +885,7 @@ class RowStore {
         const Pending &p = pending_[tag_pending[tag]];
         const uint8_t *row = bounce_ + (size_t)tag * kSpanMax + p.row_off;
         for (uint8_t *dst : p.dsts) std::memcpy(dst, row, row_bytes_);
+        if (cache_) cache_->insert(p.row_id, row);
         p.file->discard_cache(p.read_off, p.read_len);
         if (next < total) submit_slot(tag);
       }
@@ -823,6 +900,8 @@ class RowStore {
   std::vector<Extent> extents_;
   std::unique_ptr<BatchReader> reader_;
   uint8_t *bounce_ = nullptr;
+  std::unique_ptr<RowCache> cache_;
+  int64_t cache_hits_ = 0, cache_misses_ = 0;
 
   std::vector<Pending> pending_;
   std::unordered_map<int64_t, size_t> pending_index_;
@@ -889,6 +968,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("flush", &RowStore::flush, py::arg("signal_addr") = 0,
            py::call_guard<py::gil_scoped_release>())
+      .def("set_cache_bytes", &RowStore::set_cache_bytes, py::arg("bytes"))
+      .def("cache_stats", &RowStore::cache_stats)
       .def("io_backend", &RowStore::io_backend)
       .def_property_readonly("row_bytes", &RowStore::row_bytes)
       .def_property_readonly("total_rows", &RowStore::total_rows);

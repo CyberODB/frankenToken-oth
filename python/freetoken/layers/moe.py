@@ -12,7 +12,7 @@ from freetoken.distributed import (
 )
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.fused import fused_topk
-from freetoken.moe import split_check
+from freetoken.moe import expert_stream, split_check
 from freetoken.moe.offload_cache import OffloadMoeCache
 
 from .base import BaseOP
@@ -595,6 +595,8 @@ class OffloadMoELayer(MoELayer):
             return out
         cache.materialize_layer(self.layer_id)
         _debug_sync_prefill("prefill_after_materialize", self.layer_id)
+        if expert_stream.prefill_routed_enabled():
+            cache.prefill_routes = topk_ids
         cache.copy_missing()
         _debug_sync_prefill("prefill_after_copy_missing", self.layer_id)
         out = self._expert_gemm(

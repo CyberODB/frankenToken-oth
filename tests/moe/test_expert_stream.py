@@ -19,7 +19,7 @@ def _clean(monkeypatch):
     monkeypatch.setattr(expert_stream, "_views", {})
     monkeypatch.setattr(expert_stream, "_ring", None)
     expert_stream._open_sidecar.cache_clear()
-    for name in ("FREETOKEN_EXPERT_STREAM", "FREETOKEN_EXPERT_PREFILL_HITS", "FREETOKEN_MAP_LOCKED_BANKS"):
+    for name in ("FREETOKEN_EXPERT_STREAM", "FREETOKEN_EXPERT_PREFILL_HITS", "FREETOKEN_EXPERT_PREFILL_ROUTED", "FREETOKEN_MAP_LOCKED_BANKS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("FREETOKEN_SKIP_BANK_PIN", "1")
     monkeypatch.setenv("FREETOKEN_SKIP_BANK_LOCK", "1")
@@ -91,10 +91,60 @@ def test_runs():
     assert expert_stream._runs(np.array([0, 1, 2, 5, 7, 8])) == [(0, 3), (5, 6), (7, 9)]
 
 
+def test_routed_slots():
+    slots = torch.tensor([7, -1, 3, -1, -1, 9], dtype=torch.int32)
+    ids = torch.tensor([[2, 3], [3, 2]], dtype=torch.int32)
+    assert expert_stream._routed_slots(slots, ids, False).tolist() == [-2, -2, 3, -1, -2, -2]
+    assert expert_stream._routed_slots(slots, ids, True).tolist() == [-2, -2, 3, -1, -1, -2]
+    assert expert_stream._routed_slots(slots, torch.tensor([[5, -1]]), True).tolist() == [7, -1, -2, -2, -2, 9]
+
+
+class _FakeCache:
+    """What prefill_copy uses of OffloadMoeCache, on the CPU: one layer in host RAM, 6 experts, one large bank and one small one."""
+
+    def __init__(self, pools, pad=0):
+        self.pool_sizes, self.num_experts, self._copy_fused_ok = pools, 6, False
+        self.large, self.small = torch.arange(6 * 300_000).view(6, -1).to(torch.uint8), torch.arange(6 * 8).view(6, -1).to(torch.uint8)
+        self.stage = [torch.full_like(self.large, 0xAB), torch.full_like(self.small, 0xAB)]
+        self.banks, self.layer_layout = [([self.large], None), ([self.small], None)], [0]
+        self._row_bytes, self._pad_bytes, self._gather_feat_bytes = [(300_000, 8)], [(pad, 0)], [None]
+        self.slot_for_id = torch.tensor([[7, -1, 3, -1, -1, 9]], dtype=torch.int32)
+        self.prefill_hit_rows = self.prefill_total_rows = 0
+        self.prefill_routes, self.counted = None, []
+
+    def stage_views(self, layer_id, buffer):
+        return self.stage
+
+    def count_routed_prefill(self, *counts):
+        self.counted.append(counts)
+
+
+@pytest.mark.parametrize("pad, want", [(0, [0, 3]), (64, [0, 1, 3, 4])])
+def test_routed_prefill_copies_only_the_picked_experts(pad, want):
+    cache = _FakeCache([4, 4], pad)
+    cache.prefill_routes = torch.tensor([[0, 3], [3, 0], [0, 0]])
+    assert expert_stream.prefill_copy(cache, 0)
+    for expert in range(6):
+        assert torch.equal(cache.stage[0][expert], cache.large[expert]) == (expert in want)
+        assert expert in want or bool((cache.stage[0][expert] == 0xAB).all())
+    assert torch.equal(cache.stage[1], cache.small)
+    assert cache.counted == [(3, len(want), len(want))]
+    assert cache.prefill_routes is None  # used once
+    assert not expert_stream.prefill_copy(cache, 0)
+
+
+def test_routed_prefill_needs_several_pools():
+    cache = _FakeCache([8])
+    cache.prefill_routes = torch.tensor([[0, 3]])
+    assert not expert_stream.prefill_copy(cache, 0)
+    assert cache.prefill_routes is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("routed", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("hits", [False, True])
-def test_prefill_copy_fills_the_staging_buffer(tmp_path, monkeypatch, stream, hits):
+def test_prefill_copy_fills_the_staging_buffer(tmp_path, monkeypatch, stream, hits, routed):
     from freetoken.moe.offload_cache import OffloadMoeCache
 
     monkeypatch.setenv("FREETOKEN_EXPERT_STREAM_RING_MB", "8")
@@ -129,10 +179,18 @@ def test_prefill_copy_fills_the_staging_buffer(tmp_path, monkeypatch, stream, hi
                 t.zero_()
     for layer in (0, 1, 2, 1):
         cache.materialize_layer(layer)
-        resident = int((cache.slot_for_id[layer] >= 0).sum())
+        picked = list(range(E))
+        if routed:
+            picked = sorted(torch.randperm(E)[:7].tolist())
+            cache.prefill_routes = torch.tensor(picked, device="cuda", dtype=torch.int32).view(-1, 1)
+            for view in cache.stage_views(layer, 0):
+                view.fill_(-3.0)
+        resident = int((cache.slot_for_id[layer, picked] >= 0).sum())
         before = cache.prefill_hit_rows
         cache.copy_missing()
         assert cache.prefill_hit_rows - before == (resident if hits else 0)
         for name, view in zip(cache.bank_schema, cache.stage_views(layer, 0)):
-            assert torch.equal(view.cpu(), truth[name][layer])
+            assert torch.equal(view[picked].cpu(), truth[name][layer][picked])
+            rest = [e for e in range(E) if e not in picked]
+            assert bool((view[rest] == -3.0).all())
     assert cache.prefill_hit_rows > 0 or not hits
