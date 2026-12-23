@@ -127,6 +127,7 @@ def test_dsh_keeps_the_key_out_of_the_variable_its_web_search_reads(monkeypatch,
 @pytest.mark.parametrize("agent", ["hermes", "openclaw"])
 def test_config_files_holding_the_key_are_owner_only(agent, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Path.home() on Windows
     old_umask = os.umask(0o022)
     try:
         for key in ("sk-first", "sk-second"):
@@ -143,4 +144,6 @@ def test_config_files_holding_the_key_are_owner_only(agent, monkeypatch, tmp_pat
         os.umask(old_umask)
     written = [p for p in tmp_path.rglob("*") if p.is_file() and "sk-" in p.read_text()]
     assert len(written) == 2
+    if os.name == "nt":
+        return  # no Unix file modes
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in written)
