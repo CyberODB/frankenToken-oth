@@ -118,3 +118,24 @@ def test_short_prompts_cannot_starve_the_long_one(prefill):
         _add(prefill, uid, 60)
         served.append(_step(prefill)[0][0])
     assert served == [2, 3, 4, 5, 1]
+
+
+def _small_pool(pages: int) -> PrefillManager:
+    page_table = torch.zeros(8, 512, dtype=torch.int32)
+    cache = CacheManager(pages, 1, page_table, "radix")
+    return PrefillManager(cache, TableManager(max_running_reqs=8, page_table=page_table), DecodeManager(page_size=1))
+
+
+@pytest.mark.parametrize("pages, second_pass", [(271, [(2, 10)]), (270, [(1, 64)])])
+def test_a_short_prompt_leaves_the_half_read_one_its_kv(pages, second_pass):
+    """200 + 1 tokens half read and 10 + 60 new need 271: one page less and the short one must wait."""
+    prefill = _small_pool(pages)
+    ids = torch.arange(200, dtype=torch.int32)
+    prefill.pending_list.append(PendingReq(1, ids, SamplingParams(max_tokens=1)))
+    batch = prefill.schedule_next_batch(64, short_first=True)
+    prefill.cache_manager.allocate_paged(batch.reqs)
+    batch.reqs[0].complete_one()
+
+    prefill.pending_list.append(PendingReq(2, ids[:10] + 1000, SamplingParams(max_tokens=60)))
+    batch = prefill.schedule_next_batch(64, short_first=True)
+    assert [(r.uid, r.extend_len) for r in batch.reqs] == second_pass
