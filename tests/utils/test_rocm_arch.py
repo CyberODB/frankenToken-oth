@@ -5,6 +5,7 @@ import sys
 import types
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from freetoken.utils import arch
@@ -78,6 +79,7 @@ def test_rocm_loaders_pin_tvm_ffi_to_resolved_arch(monkeypatch):
     monkeypatch.setitem(sys.modules, "tvm_ffi", tvm_ffi)
     monkeypatch.setitem(sys.modules, "tvm_ffi.cpp", tvm_ffi_cpp)
     monkeypatch.setenv(utils.DISABLE_KERNEL_CACHE_ENV, "1")
+    monkeypatch.setenv("FT_NINJA_FASTPATH", "0")  # Windows-only step that patches the real tvm_ffi, not this fake
     monkeypatch.setenv(utils.ROCM_ARCH_LIST_ENV, "gfx1100 gfx1200")
     monkeypatch.setattr(utils, "_is_rocm", lambda: True)
     monkeypatch.setattr(utils, "_rocm_arch_list", lambda: ["gfx1201"])
@@ -93,6 +95,7 @@ def test_rocm_loaders_pin_tvm_ffi_to_resolved_arch(monkeypatch):
     assert os.environ[utils.ROCM_ARCH_LIST_ENV] == "gfx1100 gfx1200"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="tvm_ffi links amdhip64.lib itself on Windows")
 def test_rocm_link_flags_support_versioned_modular_sdk(monkeypatch, tmp_path):
     import torch.utils.cpp_extension as cpp_extension
 

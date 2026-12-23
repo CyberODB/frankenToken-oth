@@ -3,11 +3,19 @@ subscription reaches it, so the first send waits for every named subscriber, and
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 
 import pytest
 from freetoken.utils.mp import ZmqPubQueue, ZmqSubQueue
+
+
+def _free_tcp_addr():
+    """A free loopback address: libzmq has no ``ipc://`` on Windows, and TCP works everywhere."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return f"tcp://127.0.0.1:{probe.getsockname()[1]}"
 
 
 def _late_subscribers(addr, names, delay=0.3):
@@ -24,8 +32,8 @@ def _late_subscribers(addr, names, delay=0.3):
 
 
 @pytest.mark.parametrize("wait", [True, False])
-def test_first_send_reaches_subscribers_that_connect_late(tmp_path, wait):
-    addr = f"ipc://{tmp_path}/fanout"
+def test_first_send_reaches_subscribers_that_connect_late(wait):
+    addr = _free_tcp_addr()
     pub = ZmqPubQueue(addr, create=True, encoder=dict, subscribers=["rank 1", "rank 2"] if wait else ())
     thread, subs = _late_subscribers(addr, ["rank 1", "rank 2"])
     try:
@@ -42,8 +50,8 @@ def test_first_send_reaches_subscribers_that_connect_late(tmp_path, wait):
             queue.stop()
 
 
-def test_wait_times_out_naming_the_subscriber_that_never_came(tmp_path):
-    addr = f"ipc://{tmp_path}/fanout"
+def test_wait_times_out_naming_the_subscriber_that_never_came():
+    addr = _free_tcp_addr()
     pub = ZmqPubQueue(addr, create=True, encoder=dict, subscribers=["rank 1", "rank 2"], subscribe_timeout=1.0)
     # rank 1 connects twice (a reconnect): it still stands for one rank, not for rank 2
     thread, subs = _late_subscribers(addr, ["rank 1", "rank 1"], delay=0.1)
