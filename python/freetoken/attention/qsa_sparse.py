@@ -126,6 +126,8 @@ class QSASparseMetadata(BaseAttnMetadata):
     q_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     q_index:          torch.Tensor | None = None  # [T, index_heads, index_head_dim], the current layer's normed+roped index queries
+    octave_k:         torch.Tensor | None = None  # [T, num_kv, head_dim], Octave only: the current layer's normed+roped keys
+    octave_v:         torch.Tensor | None = None  # [T, num_kv, head_dim], Octave only: the current layer's values
     # fmt: on
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
@@ -180,15 +182,16 @@ class QSASparseAttnBackend(BaseAttnBackend):
             ).to(self.device)
 
         from freetoken.kernel.triton.qsa import FUSED_KV_FORMATS
-
-        self.kv_format = self.kvcache.kv_format.name
-        assert self.kv_format in FUSED_KV_FORMATS, f"qsa_prepare cannot store {self.kv_format} K/V"
-        self._block_topk_kernel = _resolve_block_topk()
         from freetoken.kvcache.format import OCTAVE
 
         self._octave = self.kvcache.kv_format is OCTAVE
+        # the fused kernel has no Octave encoder: it writes plain rows, which _octave_attend then stores
+        self.kv_format = "none" if self._octave else self.kvcache.kv_format.name
+        assert self.kv_format in FUSED_KV_FORMATS, f"qsa_prepare cannot store {self.kv_format} K/V"
+        self._block_topk_kernel = _resolve_block_topk()
         self._octave_partials: torch.Tensor | None = None
         self._octave_heads = config.num_qo_heads
+        self._octave_kv_heads = config.num_kv_heads
         if self._octave:
             # one shared buffer for every layer's split partials (layers run in turn), as vLLM does
             self._octave_partials = torch.empty(
@@ -352,6 +355,10 @@ class QSASparseAttnBackend(BaseAttnBackend):
         # NOTE: in one kernel a ring write can hit a row a straddling group still has to read once a request has more rows than this
         store_ring = md.max_extend_len <= self.ring_capacity - self.ratio + 1
         ring = self.kvcache.pending_ring(slot)
+        if self._octave:
+            kv_rows, kv_caches = self._octave_kv_rows(md, rows)
+        else:
+            kv_rows, kv_caches = batch.out_loc, self.fused_kv_caches(layer_id)
         q, gate = qsa_prepare(
             attn.qkv,
             attn.num_q_heads,
@@ -368,7 +375,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             self._index_rope_cache(),
             md.q_rope_cache,
             md.k_rope_cache,
-            batch.out_loc,
+            kv_rows,
             md.token_to_req,
             md.cu_seqlens,
             md.ring_slots,
@@ -380,11 +387,21 @@ class QSASparseAttnBackend(BaseAttnBackend):
             self.ratio,
             store_ring,
             self.kv_format,
-            *self.fused_kv_caches(layer_id),
+            *kv_caches,
         )
         if not store_ring:
             qsa_store_rows(ring, md.ring_rows, index.k)
         return q, gate
+
+    def _octave_kv_rows(self, md: QSASparseMetadata, rows: int) -> tuple[torch.Tensor, tuple[torch.Tensor | None, ...]]:
+        """Octave: row ids and per-forward K/V rows for the prepare kernel, in place of the cache slots."""
+        shape = (self._octave_kv_heads, self.head_dim)
+        md.octave_k = self._scratch("octave_k", rows, *shape, dtype=self.dtype)
+        md.octave_v = self._scratch("octave_v", rows, *shape, dtype=self.dtype)
+        row_ids = self._graph.get("octave_rows")
+        if row_ids is None or rows > row_ids.shape[0]:
+            row_ids = torch.arange(rows, dtype=torch.int32, device=self.device)
+        return row_ids[:rows], (md.octave_k, md.octave_v, None, None)
 
     def fused_kv_caches(self, layer_id: int) -> tuple[torch.Tensor | None, ...]:
         """Slot-flat K/V caches and their scales (None without scales) for the prepare kernel."""
@@ -410,8 +427,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
 
         md = batch.attn_metadata
         if self._octave:
-            return self._octave_attend(q, k, v, indices, layer_id, batch)
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
+            return self._octave_attend(q, md.octave_k, md.octave_v, indices, layer_id, batch)
         return qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),
@@ -440,7 +456,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         from freetoken.kernel import octave
 
         md = batch.attn_metadata
-        positions = md.positions.to(torch.int32)  # bound by qsa_select's first layer this forward
+        positions = md.positions.to(torch.int32)  # bound by qsa_plan's first layer this forward
         self.kvcache.store_kv(k, v, batch.out_loc, layer_id, positions=positions)
         cache = self.kvcache.octave_cache(layer_id)
         wtab, wtags, _, stab, stags, _ = self.kvcache.octave_tables(layer_id)
@@ -641,8 +657,9 @@ class QSASparseAttnBackend(BaseAttnBackend):
         }
         if self._octave:
             self._graph["octave_out"] = empty(min(rows, _OCTAVE_ROW_CHUNK), self._octave_heads, self.head_dim, dtype=torch.float32)
-        if topk_scratch:
-            self._graph["topk_scratch"] = empty(chunk, topk_scratch, dtype=torch.int32)
+            for name in ("octave_k", "octave_v"):
+                self._graph[name] = empty(rows, self._octave_kv_heads, self.head_dim, dtype=self.dtype)
+            self._graph["octave_rows"] = torch.arange(rows, dtype=torch.int32, device=self.device)
         if select_scratch:
             # zero once: the selection leaves its split counters at zero after every launch
             self._graph["select_scratch"] = torch.zeros((chunk, select_scratch), dtype=torch.int32, device=self.device)
