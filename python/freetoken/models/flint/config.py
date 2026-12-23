@@ -26,7 +26,9 @@ def parse_config(hf: Any) -> ModelConfig:
         raise ValueError("Flint dense MLP layers must form a leading contiguous prefix")
     if int(getattr(hf, "decoder_sparse_step", 1)) != 1:
         raise ValueError("Flint requires an MoE block in every layer after the dense prefix")
-    if getattr(hf, "rope_scaling", None):
+    # transformers>=5 nests theta and a "default" rope type in one dict; older configs keep a flat rope_theta
+    rope_params = getattr(hf, "rope_parameters", None) or getattr(hf, "rope_scaling", None) or {}
+    if rope_params.get("rope_type", rope_params.get("type", "default")) != "default":
         raise NotImplementedError("Flint RoPE scaling is not supported")
     if hf.hidden_act != "silu" or hf.router_score_function != "sigmoid":
         raise ValueError("Flint requires SwiGLU experts and sigmoid routing")
@@ -37,7 +39,8 @@ def parse_config(hf: Any) -> ModelConfig:
         raise ValueError("Flint requires full and sliding attention with a positive window")
     rope = RotaryConfig(
         head_dim=int(hf.head_dim), rotary_dim=int(hf.head_dim),
-        max_position=int(hf.max_position_embeddings), base=float(hf.rope_theta), scaling=None,
+        max_position=int(hf.max_position_embeddings),
+        base=float(rope_params["rope_theta"] if "rope_theta" in rope_params else hf.rope_theta), scaling=None,
     )
     return ModelConfig(
         num_layers=layers, num_qo_heads=int(hf.num_attention_heads),
