@@ -150,6 +150,7 @@ def _expert_scales(gate_up: list[GgufTensorInfo], down: GgufTensorInfo, experts:
 
 def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int = 0, dummy: bool = False, device: torch.device | None = None):
     """``ExpertBanks`` with one bank per (layer, role): pinned host banks for the offload cache, filled from the file and pinned while later layers load, or resident banks on ``device``."""
+    from freetoken.moe import expert_stream
     from freetoken.moe.expert_banks import ExpertBanks
     from freetoken.moe.host_banks import HostBank, PinPipeline, backing_for, map_locked_banks
 
@@ -208,7 +209,15 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                 map_down = not dummy and backing != "cuda" and down_dtype == d.dtype and map_locked_banks(layer)
                 down_bank = HostBank.mapped(d) if map_down else HostBank(tuple(d.shape), down_dtype, backing=backing)
                 mapped_bytes += down_bank.nbytes if map_down else 0
-                host = {"gate_up": HostBank(gate_up_shape, gu_dtype, backing=backing), "down": down_bank}
+                # FREETOKEN_EXPERT_STREAM (2026-12-23): gate_up views the sidecar file, which holds it already interleaved
+                gate_up_view = None
+                if map_down and expert_stream.enabled():
+                    expert_stream.register_view(d, down.path, down.offset)
+                    if not promote and gu_dtype == rows[0].dtype:
+                        gate_up_view = expert_stream.gate_up_view(model_path, first_layer + layer, parts, gate_up_shape, gu_dtype)
+                gate_up_bank = HostBank(gate_up_shape, gu_dtype, backing=backing) if gate_up_view is None else HostBank.mapped(gate_up_view)
+                mapped_bytes += 0 if gate_up_view is None else gate_up_bank.nbytes
+                host = {"gate_up": gate_up_bank, "down": down_bank}
                 if scaled:
                     host["global"] = HostBank((experts, 4), torch.float32, backing=backing)
                 banks = {role: bank.tensor for role, bank in host.items()}
@@ -247,7 +256,8 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                     banks["down_bias"].zero_()
             else:
                 start = 0
-                for info, r in zip(parts, rows):
+                gate_up_is_view = device is None and host["gate_up"].is_mapped
+                for info, r in () if gate_up_is_view else zip(parts, rows):
                     dst = banks["gate_up"][:, start : start + r.shape[1]]
                     if reader is not None and dst.dtype == r.dtype and not promote:
                         _read_rows(reader, info, dst)
@@ -265,7 +275,7 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                     if reader is not None:
                         reader.wait()
                     banks["down"].copy_(d)
-                for info in (*parts,) if down_is_view else (*parts, down):
+                for info in (*(() if gate_up_is_view else parts), *(() if down_is_view else (down,))):
                     _drop_page_cache(info)
             if device is None:
                 pins(layer, host)
@@ -274,7 +284,8 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
     total = sum(t.numel() * t.element_size() for ts in sources.values() for t in ts)
     logger.info_rank0(f"GGUF expert banks: {num_layers} layers, {total / 2**30:.1f} GiB {'on ' + str(device) if device is not None else 'in host RAM'}")
     if mapped_bytes:
-        logger.info_rank0(f"GGUF expert banks: {mapped_bytes / 2**30:.2f} GiB of that are read-only views of the file (FREETOKEN_MAP_LOCKED_BANKS, locked layers' down banks), not RAM copies")
+        logger.info_rank0(f"GGUF expert banks: {mapped_bytes / 2**30:.2f} GiB of that are read-only file views (locked layers, FREETOKEN_MAP_LOCKED_BANKS / FREETOKEN_EXPERT_STREAM), not RAM copies")
+        expert_stream.start_release_watch()
     # the _bias formats are the gguf layouts plus the per-expert bias bank rows (_BANK_SCHEMAS)
     return ExpertBanks(("gguf_scaled" if scaled else "gguf") + ("_bias" if biased else ""), sources, kind=QuantKind.GGUF, kernel="ggml", layout=None, layer_tags=tags, row_tail_bytes=tails)
 

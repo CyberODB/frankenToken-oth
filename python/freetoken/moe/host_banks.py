@@ -353,7 +353,8 @@ def backing_for(layer_id: int) -> str | None:
 def map_locked_banks(layer_id: int) -> bool:
     """``FREETOKEN_MAP_LOCKED_BANKS=1`` and this layer is planned LOCKED: its byte-copy banks become read-only file views
     (:meth:`HostBank.mapped`) instead of RAM copies. Added 2026-11-08 (ROCm fork, host-RAM plan)."""
-    if os.environ.get("FREETOKEN_MAP_LOCKED_BANKS", "").strip().lower() not in ("1", "true", "yes", "on"):
+    names = ("FREETOKEN_MAP_LOCKED_BANKS", "FREETOKEN_EXPERT_STREAM")
+    if not any(os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on") for name in names):
         return False
     plan = _requested_residency
     return plan is not None and 0 <= layer_id < len(plan.labels) and plan.labels[layer_id] == HostResidency.LOCKED.value

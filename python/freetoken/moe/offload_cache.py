@@ -1317,6 +1317,8 @@ class OffloadMoeCache:
         cpu_only = self.cpu_layer_ids - self.locked_hybrid
         if cpu_only:
             parts.append(f"cpu-only {_layers(len(cpu_only))}")
+        if parts and self.prefill_hit_rows:
+            parts.append(f"prefill experts taken from the GPU so far {self.prefill_hit_rows}/{self.prefill_total_rows}")
         return "MoE decode, " + "; ".join(parts) if parts else None
 
     def decode_miss_stats_per_layer(self) -> dict:
@@ -1397,11 +1399,13 @@ class OffloadMoeCache:
                 )
             # the only copy a non-pinned layer ever needs is the non-overlap prefill materialize, which schedules the whole layer into staging buffer 0 with position == expert id -- a plain synchronous pageable H2D copy
             # never CUDA-graph captured: prefill is not captured, and decode of an unpinned layer routes to the CPU executor or, locked_hybrid, to the staged fetch above
+            from freetoken.moe import expert_stream
             from freetoken.prefill_prof import prefill_profiler
 
             with prefill_profiler.section("pageable_copy", sum(b[0][layer_id].nbytes for b in self.banks) if prefill_profiler.on else 0):
-                for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
-                    view.copy_(per_layer[layer_id])
+                if not expert_stream.prefill_copy(self, layer_id):
+                    for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, 0)):
+                        view.copy_(per_layer[layer_id])
             return
         # materialize stages rows of staging buffer 0; ensure stages slots local to the layer's pool
         whole = self._pending_whole_layer
