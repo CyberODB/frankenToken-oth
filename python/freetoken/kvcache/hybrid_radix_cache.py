@@ -16,7 +16,7 @@ from __future__ import annotations
 import heapq
 import time
 from dataclasses import dataclass
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -81,6 +81,8 @@ class HybridRadixCache:
         # check keeps meaning exactly what it did before.
         self.mamba_host_evictable = 0
         self.mamba_host_protected = 0
+        # called with a node right before its KV and snapshots are given up, while it is still linked (kv_ram_store.py)
+        self.on_evict: Callable[[RadixTreeNode], None] | None = None
 
     # ---------------------------------------------------------------- match / insert
     def match_prefix(self, input_ids: torch.Tensor) -> HybridMatch:
@@ -146,6 +148,24 @@ class HybridRadixCache:
         if node.mamba_host_ref_count == 0:
             self.mamba_host_evictable += 1
         return True
+
+    def insert_kv(self, input_ids: torch.Tensor, kv_indices: torch.Tensor) -> None:
+        """Append KV without a checkpoint: ``kv_indices`` holds only the part of ``input_ids`` the tree lacks. The caller
+        checkpoints the end of the path (``attach_host``) before anything can evict it."""
+        node, prefix_len = self._walk(input_ids)
+        assert prefix_len + len(kv_indices) == len(input_ids), "KV does not start where the tree ends"
+        new_node = RadixTreeNode(self.key_fn)
+        new_node.set_key_value(input_ids[prefix_len:].clone(), kv_indices.clone())
+        new_node.set_parent(node)
+        self.full_evictable += new_node.length
+
+    def path_keys(self, node: RadixTreeNode) -> torch.Tensor:
+        """The keys from the root to the end of ``node``."""
+        keys = []
+        while not node.is_root():
+            keys.append(node._key)
+            node = node.parent
+        return torch.cat(keys[::-1])
 
     def evict_host(self, num: int) -> List[int]:
         """Drop host-tier checkpoints by LRU (node timestamp) to make room in the bank. Unlike
@@ -218,6 +238,8 @@ class HybridRadixCache:
             node = heapq.heappop(leaves)
             if node.ref_count != 0 or not node.is_leaf() or node.is_root():
                 continue
+            if self.on_evict is not None:
+                self.on_evict(node)
             freed += node.length
             kv.append(node.value)
             self.full_evictable -= node.length
@@ -244,6 +266,8 @@ class HybridRadixCache:
             if node.is_leaf() and node.ref_count == 0 and node.mamba_host is None:
                 # A leaf that keeps a bank checkpoint still has a reason to exist, so it is
                 # tombstoned (KV kept) rather than deleted -- that checkpoint is the resume point.
+                if self.on_evict is not None:
+                    self.on_evict(node)
                 kv.append(node.value)
                 self.full_evictable -= node.length
                 self._free_node_mamba(node, mamba)
@@ -313,6 +337,8 @@ class HybridRadixCache:
         freed = 0
         while (parent.mamba_value is None and parent.mamba_host is None and parent.is_leaf()
                and parent.ref_count == 0 and not parent.is_root()):
+            if self.on_evict is not None:
+                self.on_evict(parent)
             kv_out.append(parent.value)
             self.full_evictable -= parent.length
             freed += parent.length

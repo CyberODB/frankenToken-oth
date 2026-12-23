@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, Set
+from typing import TYPE_CHECKING, Iterable, Set
 
 from freetoken.core import Batch, Req
+
+if TYPE_CHECKING:
+    from .reply_share import ReplyShare
 
 
 @dataclass
@@ -12,6 +15,7 @@ class DecodeManager:
     # slots a decode step may hold past each request's committed length (provisional rows)
     token_headroom: int = 0
     running_reqs: Set[Req] = field(default_factory=set)
+    share: ReplyShare | None = None  # FT_SCHED_SHARE_REPLY: which chats may take a step
 
     def filter_reqs(self, reqs: Iterable[Req]) -> None:
         self.running_reqs = {req for req in self.running_reqs.union(reqs) if req.can_decode}
@@ -35,7 +39,12 @@ class DecodeManager:
     def schedule_next_batch(self) -> Batch | None:
         if not self.runnable:
             return None
-        return Batch(reqs=sorted(self.running_reqs, key=lambda req: req.uid), phase="decode")
+        reqs = sorted(self.running_reqs, key=lambda req: req.uid)
+        if self.share is not None:
+            reqs = self.share.runnable_now(reqs)
+            if not reqs:
+                return None
+        return Batch(reqs=reqs, phase="decode")
 
     @property
     def runnable(self) -> bool:

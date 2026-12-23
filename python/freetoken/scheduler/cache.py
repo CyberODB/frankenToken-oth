@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, Callable, List, Tuple
 
 import torch
 from freetoken.core import Req
@@ -67,7 +67,8 @@ def _spans_sub(spans: Spans, cut: Spans) -> Spans:
 
 class CacheManager:
     def __init__(self, num_pages: int, page_size: int, page_table: torch.Tensor, type: str,
-                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False):
+                 linear_state_pool=None, swa_pool=None, sliding_window_size=None, radix_lookahead: bool = False,
+                 kv_pools: Callable[[], list] | None = None):
         # The `_free_slots` follows a page-aligned manner. For example, if page_size = 2,
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
@@ -95,6 +96,9 @@ class CacheManager:
         # attributes leave the defaults untouched (Gemma4).
         if swa_pool is not None:
             self.prefill_chunk_budget = getattr(swa_pool, "prefill_chunk_budget", None)
+        # Evicted prefixes kept in system RAM (kvcache/kv_ram_store.py); None unless FREETOKEN_KV_RAM_GB asks for it.
+        # ``kv_pools`` lists every pool addressed by this manager's slots: the model's, and a draft model's own.
+        self.ram_store = self._make_ram_store(kv_pools, page_size, type)
         self.prefix_cache = self._make_prefix_cache(device, page_size, type)
         self.device = device
         self.num_pages = num_pages
@@ -132,17 +136,127 @@ class CacheManager:
     def _make_prefix_cache(self, device, page_size, type):
         if type == "hybrid_radix":
             from freetoken.kvcache.hybrid_radix_cache import HybridRadixCache
-            return HybridRadixCache(device, page_size)
+            tree = HybridRadixCache(device, page_size)
+            if self.ram_store is not None:
+                tree.on_evict = self._save_to_ram
+            return tree
         if type == "swa_radix":
             from freetoken.kvcache.swa_radix_cache import SWARadixCache
             return SWARadixCache(device, page_size, self.windows)
         return create_prefix_cache(device=device, type=type, page_size=page_size)
 
-    def match_req(self, req: PendingReq, max_len: int | None = None) -> MatchResult:
+    # ------------------------------------------------------------------ evicted prefixes in system RAM
+    def _make_ram_store(self, kv_pools, page_size: int, type: str):
+        from freetoken.kvcache.kv_ram_store import KVRamStore, ram_store_bytes
+        from freetoken.kvcache.mha_pool import MHAKVCache
+        from freetoken.kvcache.qsa_pool import QSAKVCache
+
+        max_bytes = ram_store_bytes()
+        if not max_bytes:
+            return None
+        gdn = self.linear_state_pool
+        why = None
+        if type != "hybrid_radix" or kv_pools is None:
+            why = f"the {type} cache does not support it"
+        elif gdn is None or gdn.num_host_slots <= 1:
+            why = "it needs the GDN host bank"
+        elif gdn._bank_mode == "int8":
+            why = "it needs the GDN bank in fp32 or bf16"
+        elif other := [p.__class__.__name__ for p in kv_pools() if p.__class__ not in (MHAKVCache, QSAKVCache)]:
+            why = f"KV pool {other[0]} does not support it"
+        if why is not None:
+            logger.warning(f"FREETOKEN_KV_RAM_GB ignored: {why}")
+            return None
+        logger.info(f"Evicted chats go to system RAM, up to {max_bytes / 2**30:.1f} GiB")
+        return KVRamStore(max_bytes, page_size, kv_pools)
+
+    def _save_to_ram(self, node) -> None:
+        """Tree callback: ``node`` is about to lose its KV and checkpoints."""
+        from freetoken.kvcache.kv_ram_store import prefix_digests
+
+        store, gdn = self.ram_store, self.linear_state_pool
+        keys = self.prefix_cache.path_keys(node)
+        end, start = len(keys), len(keys) - node.length
+        digests = prefix_digests(keys, (start, end))
+        host = node.mamba_value is None
+        slot = node.mamba_host if host else node.mamba_value
+        if not store.wants(start, digests[end], slot is not None):
+            return
+        if host and slot is not None and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)  # the copy into that bank slot may still be in flight
+        try:
+            store.save(start, end, digests, node.value,
+                       None if slot is None else lambda: gdn.export_state(slot, host=host))
+        except (RuntimeError, MemoryError) as e:  # out of memory: the prefix is evicted as if there were no store
+            logger.warning(f"Could not keep an evicted prefix in RAM: {e}")
+
+    def restore_from_ram(self, req: PendingReq, cached_len: int, max_len: int | None = None) -> bool:
+        """Bring back an evicted prefix of ``req`` that reaches past ``cached_len``; True means match again.
+
+        Call with the current match locked and the request already known to fit: what this puts in the tree is what the
+        request would have allocated anyway.
+        """
+        store = self.ram_store
+        if store is None or len(store) == 0:
+            return False
+        tree, gdn = self.prefix_cache, self.linear_state_pool
+        keys = self._match_keys(req, max_len)
+        node, in_tree = tree._walk(keys)
+        chain = store.plan(keys, in_tree, cached_len)
+        if not chain:
+            return False
+        target = chain[-1].end
+        need = max(0, target - in_tree) // self.page_size
+        pages, bank, done = None, None, False
+        tree.inc_lock(node)  # making room must not evict the prefix this extends
+        store.pin(chain)     # nor drop the copies it reads
+        try:
+            self.ensure_mamba_host_slots(1)
+            if gdn.num_free_host_slots < 1 or need * self.page_size > self.available_size:
+                return False
+            bank = gdn.alloc_host(1)[0]
+            pages = self._allocate(need)
+            slots = self._page_to_token(pages)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)  # a dropped step may still be writing a slot reused here
+            pos = in_tree
+            for entry in chain:
+                if entry.end > pos:
+                    store.restore(entry, pos, slots[pos - in_tree : entry.end - in_tree])
+                    pos = entry.end
+            gdn.import_host(chain[-1].state, bank)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)  # the forward reads on its own stream
+            done = True
+        except (RuntimeError, MemoryError) as e:
+            logger.warning(f"Could not bring a prefix back from RAM: {e}")
+        finally:
+            tree.dec_lock(node)
+            store.pin([])
+            if not done:
+                if bank is not None:
+                    gdn.free_host([bank])
+                if pages is not None:
+                    self.free_slots = torch.cat([self.free_slots, pages])
+        if not done:
+            return False
+        if need:
+            tree.insert_kv(keys[:target], slots)
+        if not tree.attach_host(keys[:target], bank):
+            gdn.free_host([bank])
+        store.touch(chain)
+        logger.info(f"Brought back {target - cached_len} tokens of an evicted chat from RAM "
+                    f"({store.used_bytes / 2**30:.2f} GiB kept)")
+        return True
+
+    def _match_keys(self, req: PendingReq, max_len: int | None) -> torch.Tensor:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
         limit = input_len - 1 if max_len is None else max(0, min(input_len - 1, max_len))
-        ids = self._keys(req.input_ids, limit)
+        return self._keys(req.input_ids, limit)
+
+    def match_req(self, req: PendingReq, max_len: int | None = None) -> MatchResult:
+        ids = self._match_keys(req, max_len)
         if self.is_swa:
             from freetoken.kvcache.swa_radix_cache import SWACacheHandle
             m = self.prefix_cache.match_prefix(ids)
@@ -860,6 +974,8 @@ class CacheManager:
         self.num_pages = num_pages
         self.page_table = page_table
         self.free_slots = torch.arange(num_pages, dtype=torch.int32, device=device) * self.page_size
+        if self.ram_store is not None:
+            self.ram_store.clear()
         self.prefix_cache = self._make_prefix_cache(device, self.page_size, self.cache_type)
         # The discarded hybrid tree owned donated GDN-snapshot slots; rebuild is idle-only, so
         # reclaim the whole LinearStatePool free-list (else those slots leak -> admission hangs).
@@ -888,8 +1004,13 @@ class CacheManager:
         """Evict every unlocked prefix-cache entry and return the number of tokens freed."""
         evictable = (self.prefix_cache.full_evictable_size if (self.is_hybrid or self.is_swa)
                      else self.prefix_cache.size_info.evictable_size)
+        if self.ram_store is not None:  # a flush means forget: do not save on the way out
+            self.ram_store.clear()
+            self.prefix_cache.on_evict = None
         evicted = self._evict(evictable)
         self._free(evicted)
+        if self.ram_store is not None:
+            self.prefix_cache.on_evict = self._save_to_ram
         return len(evicted)
 
     def _evict(self, need: int) -> torch.Tensor:
