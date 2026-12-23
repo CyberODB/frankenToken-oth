@@ -36,6 +36,7 @@ from .decode import DecodeManager
 from .io import SchedulerIOMixin
 from .mm import cut_image_spans, plan_mm_batch
 from .prefill import ChunkedReq, PrefillManager
+from .reply_share import ReplyShare
 from freetoken import prefill_prof
 from .status import SchedulerStatusReporter
 from .table import TableManager
@@ -98,6 +99,10 @@ class Scheduler(SchedulerIOMixin):
                 None,
             ) or getattr(self.engine.kv_cache, "sliding_window_size", None),
             radix_lookahead=self.spec is not None and self.spec.radix_lookahead,
+            # a draft with its own KV writes it at the same slots, so a chat in RAM needs both; ranks would each decide
+            # from their own free RAM and disagree, so one GPU only
+            kv_pools=(lambda: [p for p in (self.engine.kv_cache, getattr(self.spec, "kv", None)) if p is not None])
+            if config.tp_info.size == 1 else None,
         )
         token_headroom = config.decode_rows_per_req - 1
         self.decode_manager = DecodeManager(config.page_size, token_headroom=token_headroom)
@@ -110,6 +115,10 @@ class Scheduler(SchedulerIOMixin):
             keep_images_whole=self._bidirectional_mm,
             token_headroom=token_headroom,
         )
+        if os.environ.get("FT_SCHED_SHARE_REPLY", "0") == "1":
+            share = ReplyShare(self.cache_manager, self.prefill_manager, token_headroom)
+            self.prefill_manager.share = self.decode_manager.share = share
+            logger.info_rank0("scheduler: running chats share the KV set aside for replies; one may pause when KV is short")
 
         # some alias for easy access
         self.finished_reqs: Set[Req] = set()

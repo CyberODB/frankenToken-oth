@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     from .cache import CacheManager
     from .decode import DecodeManager
+    from .reply_share import Claim, ReplyShare
     from .table import TableManager
 
 logger = init_logger(__name__)
@@ -58,6 +59,9 @@ class PrefillAdder:
     reserved_swa: int = 0
     # slots a decode step may hold past a request's own length; reserved with it
     token_headroom: int = 0
+    # FT_SCHED_SHARE_REPLY: every admitted chat's claim, checked in place of reserved_size
+    share: ReplyShare | None = None
+    share_claims: List[Claim] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.pass_budget:
@@ -70,25 +74,30 @@ class PrefillAdder:
             div_ceil(total_len, page_size) - div_ceil(cached_len, page_size)
         ) * page_size
 
+    def _kv_fits(self, req: PendingReq, cached_len: int) -> bool:
+        total_len = req.input_len + req.output_len
+        if self.share is not None:
+            return self.share.fits([*self.share_claims, self.share.claim(req.input_len, total_len, cached_len)])
+        estimated_size = self._kv_reservation_size(total_len + self.token_headroom, cached_len)
+        return estimated_size + self.reserved_size <= self.cache_manager.available_size
+
     def _try_allocate_one(self, req: PendingReq):
         if self.table_manager.available_size == 0:
             return None
+        if self.share is not None and self.share.any_paused:
+            return None
 
-        # TODO: consider host cache match case (it needs the same replay cap)
         replay = self.cache_manager.prefix_replay_tokens
-        mr = self.cache_manager.match_req(req, max_len=max(0, req.input_len - replay) if replay else None)
+        max_len = max(0, req.input_len - replay) if replay else None
+        mr = self.cache_manager.match_req(req, max_len=max_len)
         handle = mr.cuda_handle
         cached_len = handle.cached_len
-        # TODO: better estimate policy
         extend_len = req.input_len - cached_len
-        estimated_size = self._kv_reservation_size(
-            req.input_len + req.output_len + self.token_headroom, cached_len
-        )
 
-        if estimated_size + self.reserved_size > self.cache_manager.available_size:
+        if not self._kv_fits(req, cached_len):
             return None
         self.cache_manager.lock(handle)
-        if estimated_size + self.reserved_size > self.cache_manager.available_size:
+        if not self._kv_fits(req, cached_len):  # locking the hit takes its pages out of what can be evicted
             return self.cache_manager.unlock(handle)
 
         # Second currency (hybrid GDN): reserve 1 live + 2 ping-pong state slots; evict tree
@@ -99,6 +108,15 @@ class PrefillAdder:
                 self.cache_manager.ensure_mamba_slots(3)
             if pool.num_free_slots < 3:
                 return self.cache_manager.unlock(handle)
+            # The request fits, so an evicted prefix of it may come back from RAM. That costs no more KV than counted
+            # above: the restored tokens would have been prefilled into the same number of pages.
+            if self.cache_manager.restore_from_ram(req, cached_len, max_len):
+                self.cache_manager.unlock(handle)
+                mr = self.cache_manager.match_req(req, max_len=max_len)
+                handle = mr.cuda_handle
+                cached_len = handle.cached_len
+                extend_len = req.input_len - cached_len
+                self.cache_manager.lock(handle)
 
         # Third currency (SWA): refuse admission unless the swa pool can seat this request's first
         # chunk / one window (the per-chunk charge is in _add_one_req; the reclaim -- radix
@@ -133,6 +151,8 @@ class PrefillAdder:
             linear_slot_idx = pool.alloc(1)[0]
             ping_pong = tuple(pool.alloc(2))
 
+        if self.share is not None:
+            self.share_claims.append(self.share.claim(req.input_len, req.input_len + req.output_len, cached_len))
         return handle, table_idx, linear_slot_idx, ping_pong, mr.mamba_value, mr.mamba_host
 
     def _add_one_req(
@@ -308,6 +328,7 @@ class PrefillManager:
     encoder_cache: EncoderCache | None = None
     keep_images_whole: bool = False
     token_headroom: int = 0
+    share: ReplyShare | None = None  # FT_SCHED_SHARE_REPLY
     pending_list: List[PendingReq] = field(default_factory=list)
 
     def add_one_req(self, req: UserMsg) -> None:
@@ -357,6 +378,8 @@ class PrefillManager:
             encoder_cache=self.encoder_cache,
             keep_images_whole=self.keep_images_whole,
             token_headroom=self.token_headroom,
+            share=self.share,
+            share_claims=self.share.all_claims() if self.share is not None else [],
         )
         if order is not None:
             # The half-read prompts sit this pass out, but they still need the KV they were admitted for:

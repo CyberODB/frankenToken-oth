@@ -120,6 +120,16 @@ class MHAKVCache(BaseKVCachePool):
             total += int(self._scale_buffer.numel() * self._scale_buffer.element_size())
         return total // tokens, 0
 
+    def page_tensors(self) -> list[tuple[torch.Tensor, int, int]]:
+        """(tensor, page axis, rows per page) of everything a stored page owns, for copying pages out and back."""
+        out = [(self._kv_buffer, 2, 1)]
+        if self._scale_buffer is not None:
+            out.append((self._scale_buffer, 2, int(self._kv_buffer.shape[3])))
+        return out
+
+    def forget_exact_copies(self, pages: torch.Tensor) -> None:
+        """Pages were overwritten behind the kernels' back; a pool that keeps second copies by slot drops them here."""
+
     def _dense(self, layer_id: int) -> int:
         if self._layer_map is None:
             return layer_id

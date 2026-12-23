@@ -313,6 +313,22 @@ class QSAKVCache(MHAKVCache):
         )
         return kv + slab // tokens + (_ROPE_POS_BYTES if self._mrope else 0), swa
 
+    def page_tensors(self) -> list[tuple[torch.Tensor, int, int]]:
+        # the pending ring and the scratch rows belong to a request, not to a page
+        out = super().page_tensors() + [(self._cmp_k_buffer, 1, self._page_size // self._index_ratio)]
+        if self._rope_positions is not None:
+            out.append((self._rope_positions, 0, self._page_size))
+        return out
+
+    def forget_exact_copies(self, pages: torch.Tensor) -> None:
+        """The octave tables find a token by its slot id: a tag left by the page's last owner would serve that owner's K/V."""
+        if self._octave_tables is None:
+            return
+        owned = torch.zeros(int(self._kv_buffer.shape[2]), dtype=torch.bool, device=pages.device)
+        owned[pages.long()] = True
+        for tags in (self._octave_tables[1], self._octave_tables[4]):
+            tags.masked_fill_((tags >= 0) & owned[tags.clamp_min(0).long() // self._page_size], -1)
+
     def cmp_k_cache(self, slot: int) -> torch.Tensor:
         """Compressed index keys of one sparse layer: ``[rows, index_head_dim]``, e4m3 codes in uint8 when ``index_fp8``."""
         return self._cmp_k_buffer[slot]

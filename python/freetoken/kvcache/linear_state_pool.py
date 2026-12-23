@@ -412,6 +412,28 @@ class LinearStatePool:
         for name, t in self.host_slot_states.items():
             self.slot_states[name][:, dst].copy_(t[:, src], non_blocking=True)
 
+    # ROCm fork 2026-12-23: a checkpoint outside both pools, in the bank's format (kvcache/kv_ram_store.py)
+    def export_state(self, slot: int, *, host: bool) -> dict[str, torch.Tensor]:
+        """A private CPU copy of a device slot, or of a bank slot (``host``). Needs a bank in fp32 or bf16."""
+        conv, rec, extra = (
+            (self.host_conv_states, self.host_recurrent_states, self.host_slot_states) if host
+            else (self.conv_states, self.recurrent_states, self.slot_states))
+        out = {"conv": torch.empty_like(self.host_conv_states[:, 0], pin_memory=False),
+               "rec": torch.empty_like(self.host_recurrent_states[:, 0], pin_memory=False)}
+        out["conv"].copy_(conv[:, slot])
+        for layer in range(rec.shape[0]):  # the rounded temp stays one layer big, as in to_host
+            out["rec"][layer].copy_(rec[layer, slot].to(out["rec"].dtype))
+        for name, t in self.host_slot_states.items():
+            out["slot:" + name] = torch.empty_like(t[:, 0], pin_memory=False).copy_(extra[name][:, slot])
+        return out
+
+    def import_host(self, state: dict[str, torch.Tensor], dst: int) -> None:
+        """Put an exported checkpoint into bank slot ``dst``."""
+        self.host_conv_states[:, dst].copy_(state["conv"])
+        self.host_recurrent_states[:, dst].copy_(state["rec"])
+        for name, t in self.host_slot_states.items():
+            t[:, dst].copy_(state["slot:" + name])
+
     def is_linear_layer(self, layer_id: int) -> bool:
         return layer_id in self._local_index
 
