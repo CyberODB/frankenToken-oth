@@ -706,9 +706,10 @@ class Engine:
             )
             if host_slots > 1:
                 per_slot = self.linear_state_pool.host_bytes_per_slot()
+                kind = "pinned" if self.linear_state_pool.host_recurrent_states.is_pinned() else "pageable"
                 logger.info_rank0(
-                    f"GDN host snapshot bank: {host_slots - 1} pinned host slots x "
-                    f"{mem_GB(per_slot)} = {mem_GB(host_slots * per_slot)} pinned in total (slot 0 "
+                    f"GDN host snapshot bank: {host_slots - 1} {kind} host slots x "
+                    f"{mem_GB(per_slot)} = {mem_GB(host_slots * per_slot)} {kind} RAM in total (slot 0 "
                     "is the padding sink; not charged against the GPU cache budget)")
             self.ctx.linear_state_pool = self.linear_state_pool
         else:

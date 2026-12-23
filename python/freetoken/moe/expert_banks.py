@@ -386,7 +386,8 @@ def load_expert_banks(
             logger.info_rank0(f"expert banks: FTW fast path (FTW checkpoint {model_path})")
             return banks
 
-    if parallel and not _PARALLEL_READER_SUPPORTED:
+    gguf = method is not None and method.kind is QuantKind.GGUF and not mixed  # has its own threaded loader, whatever `parallel` says
+    if parallel and not gguf and not _PARALLEL_READER_SUPPORTED:
         logger.warning_rank0(
             "expert banks: parallel O_DIRECT reader unsupported on this platform "
             "(no os.O_DIRECT/preadv) -> serial build"
@@ -409,7 +410,7 @@ def load_expert_banks(
                 "override with --expert-load parallel)"
             )
             parallel = False
-    logger.info_rank0(f"expert banks: slow path ({'parallel' if parallel else 'serial'} build)")
+    logger.info_rank0("expert banks: " + ("read from the GGUF" if gguf else f"slow path ({'parallel' if parallel else 'serial'} build)"))
     # parallel's reader resolves hub ids + handles single-file/no-index checkpoints, so it won't
     # OSError on those (which would leak the banks it pre-allocated, since host banks live for
     # the process). Only NotImplementedError (quant has no parallel reader; raised before any
