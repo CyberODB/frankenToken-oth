@@ -369,6 +369,19 @@ def test_no_bank_keeps_the_old_single_resume_point_behavior():
     cm.check_integrity()
 
 
+def test_bank_stride_keeps_every_nth_boundary(monkeypatch):
+    monkeypatch.setenv("FREETOKEN_BANK_STRIDE", "2")
+    monkeypatch.setenv("FREETOKEN_BANK_STRIDE_CHUNK", "128")
+    pool = _pool(num_slots=16, host_slots=8)
+    pt = torch.zeros(4, 1024, dtype=torch.int32)
+    cm = CacheManager(64, 64, pt, "hybrid_radix", linear_state_pool=pool)
+    req = _chunked_prompt_request(cm, pool, pt, list(range(1, 641)), 640)
+    for boundary in (128, 256, 384, 512):
+        _drain_chunk(cm, pool, req, boundary)
+    assert [length for length, _slot in req.mamba_host_tracks] == [256, 512]
+    assert pool.num_free_host_slots == 5, "a skipped boundary takes no slot"
+
+
 def test_host_bank_survives_a_rebuild():
     """A runtime cache rebuild discards the tree that owned the bank checkpoints; the bank
     free-list must come back whole or the slots leak for the process lifetime."""
