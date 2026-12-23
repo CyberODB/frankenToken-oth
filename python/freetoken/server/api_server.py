@@ -1081,9 +1081,18 @@ def _serve_and_run_shell(host: str, port: int, api_key: str | None) -> None:
 
 # ROCm fork 2026-12-19 (claude-code/claude-opus-5-5): prefill pre-warm. The engine's own _warmup_prefill runs only on
 # the triton attention backend (engine.py:763) and only at 80/128 tokens, so on qsa_sparse (Octave) the first real
-# prompt pays every first-chunk setup cost. FT_PREWARM_TOKENS="10000" (comma list allowed) sends that many token ids
-# to our own /v1/completions once the engine is ready, max_tokens 2, through the real scheduler / chunking / GDN path.
+# prompt pays every first-chunk setup cost. FT_PREWARM_TOKENS="10000" (comma list allowed) sends about that many tokens
+# of plain words to our own /v1/completions once the engine is ready, max_tokens 2, through the real scheduler / chunking / GDN path.
 # Off when unset. A real request that lands meanwhile just queues behind it. Undo: unset FT_PREWARM_TOKENS.
+_PREWARM_WORDS = (
+    "the of and to in is that for it as was with be by on not he his but at are this have from or had an they which "
+    "one you were all her she there would their we him been has when who will no more if out so up said what its about "
+    "than into them can only other time new some could these two may first then do any like my now over such our man me "
+    "even most made after also did many before must through years where much your way well down should because each just "
+    "state people too how good very make world still see work long here get both between life being under never day same"
+).split()
+
+
 def _start_prewarm(host: str, port: int, api_key: str | None) -> None:
     spec = os.environ.get("FT_PREWARM_TOKENS", "").strip()
     if not spec:
@@ -1103,8 +1112,9 @@ def _start_prewarm(host: str, port: int, api_key: str | None) -> None:
             for n in lens:
                 if n < 2:
                     continue
-                ids = [1000 + (i * 7919) % 30000 for i in range(n)]  # spread ids, no long repeats
-                body = _json.dumps({"model": "prewarm", "prompt": ids, "max_tokens": 2, "temperature": 0}).encode()
+                # /v1/completions takes text only (token ids get a 400): common words, about one token each, mixed order
+                text = " ".join(_PREWARM_WORDS[(i * i + i // 7) % len(_PREWARM_WORDS)] for i in range(n))
+                body = _json.dumps({"model": "prewarm", "prompt": text, "max_tokens": 2, "temperature": 0}).encode()
                 req = urllib.request.Request(f"http://{target}:{port}/v1/completions", data=body,
                                              headers={"Content-Type": "application/json"})
                 if api_key:
@@ -1113,9 +1123,10 @@ def _start_prewarm(host: str, port: int, api_key: str | None) -> None:
                 try:
                     with urllib.request.urlopen(req, timeout=600) as r:
                         r.read()
-                    logger.info(f"prewarm: {n} tokens prefilled in {time.monotonic() - t0:.2f} s")
+                    logger.info(f"prewarm: about {n} tokens prefilled in {time.monotonic() - t0:.2f} s")
                 except Exception as e:  # noqa: BLE001 -- warmup only; never take the server down
-                    logger.warning(f"prewarm: {n} tokens failed after {time.monotonic() - t0:.2f} s: {e}")
+                    why = e.read(300).decode("utf-8", "replace") if hasattr(e, "read") else ""
+                    logger.warning(f"prewarm: {n} tokens failed after {time.monotonic() - t0:.2f} s: {e} {why}")
                     return
         finally:
             # /health and /v1/cache/status report "warming": true until here (router logs it, OpenFT shows a badge)
