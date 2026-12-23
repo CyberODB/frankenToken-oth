@@ -358,6 +358,14 @@ class PrefillManager:
             keep_images_whole=self.keep_images_whole,
             token_headroom=self.token_headroom,
         )
+        if order is not None:
+            # The half-read prompts sit this pass out, but they still need the KV they were admitted for:
+            # without this the short ones could take it and the next chunk would find nothing to evict.
+            for p in self.pending_list:
+                if p.chunked_req is not None:
+                    adder.reserved_size += adder._kv_reservation_size(
+                        p.input_len + p.output_len + self.token_headroom, p.chunked_req.cached_len
+                    )
         reqs: List[Req] = []
         chunked_list: List[PendingReq] = []
         prompt_admissions: List[Tuple[int, int, int]] = []
@@ -402,6 +410,9 @@ class PrefillManager:
             else:
                 break  # We cannot add more requests
         if len(reqs) == 0:
+            if order is not None:  # no short one fits yet: the long one reads on instead of losing the pass
+                self._short_skips = 0
+                return self.schedule_next_batch(prefill_budget)
             return None
         # admitted ones leave the queue (the chunked ones come back at the front); same as the old
         # prefix slice when the queue order was used, and correct for the short-first order too
