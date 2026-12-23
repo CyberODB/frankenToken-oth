@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import glob
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -190,12 +191,16 @@ def _keep_old_log(log_path: str) -> None:
         if os.path.getsize(log_path) == 0:
             return
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(log_path)))
-        os.replace(log_path, f"{stem}.{stamp}{ext}")
-        old = sorted(glob.glob(f"{glob.escape(stem)}.{'[0-9]' * 8}-{'[0-9]' * 6}{ext}"))
+        kept = f"{stem}.{stamp}{ext}"
+        try:
+            os.replace(log_path, kept)
+        except OSError:
+            shutil.copy2(log_path, kept)  # Windows won't rename a file that is still open somewhere
+        old =sorted(glob.glob(f"{glob.escape(stem)}.{'[0-9]' * 8}-{'[0-9]' * 6}{ext}"))
         for path in old[:-KEPT_LOGS]:
             os.remove(path)
     except OSError:
-        pass  # no log yet, or another process still holds it
+        pass  # no log yet
 
 
 def spawn_serve(argv: list[str], log_path: str, api_key: str | None = None) -> PopenChild:

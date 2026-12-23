@@ -832,6 +832,17 @@ def test_a_new_serve_keeps_the_previous_logs(tmp_path):
     assert log.read_text().strip() == "run 12" and other.read_text() == "not ours"
 
 
+def test_the_previous_log_is_kept_while_something_has_it_open(tmp_path):
+    log = tmp_path / "serve-1917.log"
+    log.write_text("crashed here")
+    with open(log, "rb"):  # on Windows this blocks the rename
+        child = spawn_serve([sys.executable, "-c", "print('new')"], str(log))
+        child.wait()
+        child.close()
+    (kept,) = (p for p in tmp_path.iterdir() if p != log)
+    assert kept.read_text() == "crashed here" and log.read_text().strip() == "new"
+
+
 def test_probe_sends_the_running_serves_key(monkeypatch):
     seen = []
 
