@@ -196,7 +196,7 @@ def _keep_old_log(log_path: str) -> None:
             os.replace(log_path, kept)
         except OSError:
             shutil.copy2(log_path, kept)  # Windows won't rename a file that is still open somewhere
-        old =sorted(glob.glob(f"{glob.escape(stem)}.{'[0-9]' * 8}-{'[0-9]' * 6}{ext}"))
+        old = sorted(glob.glob(f"{glob.escape(stem)}.{'[0-9]' * 8}-{'[0-9]' * 6}{ext}"))
         for path in old[:-KEPT_LOGS]:
             os.remove(path)
     except OSError:
