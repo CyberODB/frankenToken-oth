@@ -267,9 +267,14 @@ class CacheManager:
         tracks, req.mamba_host_tracks = req.mamba_host_tracks, None
         if not tracks:
             return
-        dropped = [host for length, host in tracks
-                   if length > upto or not self.prefix_cache.attach_host(
-                       req.input_ids[:length], host)]
+        # The tree is keyed by _keys (token PAIRS under radix_lookahead, i.e. with MTP), so a raw
+        # token lookup never matches there and every boundary was refused. A key short of the
+        # token after ``length`` must not attach: it would name a shallower node.
+        dropped = []
+        for length, host in tracks:
+            keys = self._keys(req.input_ids, length)
+            if length > upto or len(keys) != length or not self.prefix_cache.attach_host(keys, host):
+                dropped.append(host)
         self.linear_state_pool.free_host(dropped)
         logger.info_rank0(
             f"GDN bank: commit attached {len(tracks) - len(dropped)} of {len(tracks)} "

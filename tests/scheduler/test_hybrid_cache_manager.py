@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from freetoken.core import Req, SamplingParams
@@ -292,7 +293,8 @@ def _drain_chunk(cm, pool, req, boundary):
     cm.archive_chunk_track(req)
 
 
-def test_chunked_prompt_resumes_from_a_boundary_in_the_middle():
+@pytest.mark.parametrize("lookahead", [False, True], ids=["token-keys", "mtp-pair-keys"])
+def test_chunked_prompt_resumes_from_a_boundary_in_the_middle(lookahead):
     """The bug the host bank exists for: at page_size=64 a chunked prompt had exactly ONE resume
     point -- the last x64 boundary -- because intermediate chunks are deliberately never
     cache_req'd (their pages would double-free). A prompt diverging anywhere earlier re-prefilled
@@ -300,7 +302,7 @@ def test_chunked_prompt_resumes_from_a_boundary_in_the_middle():
     through pinned RAM, and the final commit hangs them on the tree."""
     pool = _pool(num_slots=16, host_slots=8)
     pt = torch.zeros(4, 512, dtype=torch.int32)
-    cm = CacheManager(64, 64, pt, "hybrid_radix", linear_state_pool=pool)
+    cm = CacheManager(64, 64, pt, "hybrid_radix", linear_state_pool=pool, radix_lookahead=lookahead)
     ids = list(range(1, 385))                       # 3 chunks of 128 -> x64 boundaries 64/192/320
     req = _chunked_prompt_request(cm, pool, pt, ids, 384)
     device_free = pool.num_free_slots
