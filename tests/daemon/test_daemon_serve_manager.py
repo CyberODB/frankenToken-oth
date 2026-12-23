@@ -817,6 +817,21 @@ def test_spawned_serve_sees_only_the_requested_key(tmp_path, monkeypatch):
         assert log.read_text().strip() == str(api_key)
 
 
+def test_a_new_serve_keeps_the_previous_logs(tmp_path):
+    log = tmp_path / "serve-1917.log"
+    other = tmp_path / "serve-1917.notes.log"
+    other.write_text("not ours")
+    for i in range(13):
+        if log.exists():
+            os.utime(log, (1_700_000_000 + i, 1_700_000_000 + i))
+        child = spawn_serve([sys.executable, "-c", f"print('run {i}')"], str(log))
+        child.wait()
+        child.close()
+    kept = sorted(p for p in tmp_path.iterdir() if p not in (log, other))
+    assert [p.read_text().strip() for p in kept] == [f"run {i}" for i in range(2, 12)]
+    assert log.read_text().strip() == "run 12" and other.read_text() == "not ours"
+
+
 def test_probe_sends_the_running_serves_key(monkeypatch):
     seen = []
 

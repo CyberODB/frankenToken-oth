@@ -17,6 +17,7 @@ Threading contract:
 
 from __future__ import annotations
 
+import glob
 import os
 import signal
 import subprocess
@@ -178,12 +179,32 @@ def serve_env(api_key: str | None) -> dict[str, str]:
     return env
 
 
+KEPT_LOGS = 10
+
+
+def _keep_old_log(log_path: str) -> None:
+    """Rename the previous serve's log to ``<name>.<its last write>.log`` so a crash can still be read
+    after the next start; the newest KEPT_LOGS stay. Best effort: a log never blocks a start."""
+    stem, ext = os.path.splitext(log_path)
+    try:
+        if os.path.getsize(log_path) == 0:
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(log_path)))
+        os.replace(log_path, f"{stem}.{stamp}{ext}")
+        old = sorted(glob.glob(f"{glob.escape(stem)}.{'[0-9]' * 8}-{'[0-9]' * 6}{ext}"))
+        for path in old[:-KEPT_LOGS]:
+            os.remove(path)
+    except OSError:
+        pass  # no log yet, or another process still holds it
+
+
 def spawn_serve(argv: list[str], log_path: str, api_key: str | None = None) -> PopenChild:
     """Spawn the serve as a session leader with its stdout+stderr going to a real logfile fd (never
     a PIPE): the file survives daemon death, so a re-adopting daemon just resumes tailing it and
     the serve never writes to a dead pipe. ``start_new_session`` makes it a process
     group leader so signals reach the whole worker tree via the group."""
     os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+    _keep_old_log(log_path)
     logf = open(log_path, "wb", buffering=0)  # truncate: a fresh serve gets a fresh log
     try:
         proc = subprocess.Popen(
