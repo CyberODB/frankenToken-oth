@@ -12,6 +12,7 @@ import asyncio
 import collections
 import functools
 import json
+import logging
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -144,7 +145,7 @@ def build_app(
             try:
                 await loop.run_in_executor(None, shutdown_hook)
             except Exception:  # noqa: BLE001
-                pass
+                logging.getLogger("freetoken.daemon").exception("shutdown step failed; the engine may still be running")
 
     def require_token(x_ft_token: str | None = Header(default=None)) -> None:
         if token is not None and x_ft_token != token:
