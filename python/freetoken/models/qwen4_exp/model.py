@@ -105,10 +105,14 @@ class Qwen4ExpDecoderLayer(BaseOP):
         else:
             with prefill_profiler.section("full_attn"):
                 block_output = self.self_attn.forward(block_input, batch)
-            hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
-            with prefill_profiler.section("moe"):
-                output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
-            return self.mlp_hyper_connection.combine(hidden, (output, inject))
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+        with prefill_profiler.section("moe"):
+            output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
+        return hidden, (output, inject)
+
+    def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Apply the MoE combine that ``forward`` returns."""
+        return self.mlp_hyper_connection.combine(hidden, *pending)
 
 
 class Qwen4ExpModel(BaseOP):
