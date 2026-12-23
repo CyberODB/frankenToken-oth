@@ -1,8 +1,11 @@
-from dataclasses import dataclass
-from typing import Dict, FrozenSet, List
+from dataclasses import dataclass, field
+from typing import Dict, FrozenSet, List, Tuple
 
 from freetoken.message import DetokenizeMsg
 from transformers import PreTrainedTokenizerBase
+
+# Tags whose real token is reported by position, so a parser can tell it from the same tag spelled out in text.
+CONTROL_TAGS = ("</think>", "<tool_call>")
 
 # Borrowed from sglang
 
@@ -71,6 +74,7 @@ class DecodeStatus:
     read_offset: int  # length of read ids
     surr_offset: int  # length of surr ids
     sent_offset: int  # length of sent out string
+    control_pos: List[int] = field(default_factory=list)  # where unsent control tags start in the full text
 
 
 class DetokenizeManager:
@@ -83,6 +87,30 @@ class DetokenizeManager:
         self.eos_token_ids = (
             eos_token_ids if eos_token_ids is not None else frozenset({tokenizer.eos_token_id})
         )
+        # token id -> tag, for the control tags this vocabulary holds as one token
+        self.control_tags: Dict[int, str] = {}
+        for tag in CONTROL_TAGS:
+            ids = tokenizer.encode(tag, add_special_tokens=False)
+            if len(ids) == 1:
+                self.control_tags[ids[0]] = tag
+
+    def _find_control_tags(self, s: DecodeStatus, first: int, surr_str: str, new_text: str) -> None:
+        """Note where the control tokens among ``s.decoded_ids[first:]`` start in the full text,
+        ``s.decoded_str + new_text``. Call before the decode offsets move."""
+        if self.control_tags.keys().isdisjoint(s.decoded_ids[first:]):
+            return
+        text = s.decoded_str + new_text
+        base = len(s.decoded_str)
+        for i in range(first, len(s.decoded_ids)):
+            tag = self.control_tags.get(s.decoded_ids[i])
+            if tag is None:
+                continue
+            before = self.tokenizer.decode(s.decoded_ids[s.surr_offset : i])
+            pos = base + len(before) - len(surr_str)
+            if not text.startswith(tag, pos):
+                pos = text.find(tag, s.control_pos[-1] + 1 if s.control_pos else base)
+            if pos >= 0:
+                s.control_pos.append(pos)
 
     def discard(self, uid: int) -> None:
         """Drop a uid's decode state without a finished DetokenizeMsg. An aborted or errored
@@ -90,9 +118,12 @@ class DetokenizeManager:
         accumulated ids and text stay in ``decode_map`` for the life of the worker."""
         self.decode_map.pop(uid, None)
 
-    def detokenize(self, msgs: List[DetokenizeMsg]) -> List[str]:
+    def detokenize(self, msgs: List[DetokenizeMsg]) -> List[Tuple[str, List[int] | None]]:
+        """Per message, the new text and the offsets in it where a real control tag starts (None when
+        the vocabulary has no such token)."""
         read_ids: List[List[int]] = []
         surr_ids: List[List[int]] = []
+        first_new: List[int] = []
         for msg in msgs:
             if msg.uid not in self.decode_map:
                 self.decode_map[msg.uid] = DecodeStatus(
@@ -106,6 +137,7 @@ class DetokenizeManager:
             tokens = msg.next_tokens
             if msg.finished and tokens and tokens[-1] in self.eos_token_ids:
                 tokens = tokens[:-1]
+            first_new.append(len(s.decoded_ids))
             s.decoded_ids.extend(tokens)
             read_ids.append(s.decoded_ids[s.surr_offset :])
             surr_ids.append(s.decoded_ids[s.surr_offset : s.read_offset])
@@ -113,10 +145,11 @@ class DetokenizeManager:
         read_texts = self.tokenizer.batch_decode(read_ids)
         surr_texts = self.tokenizer.batch_decode(surr_ids)
 
-        incremental_strs: List[str] = []
-        for msg, read_str, surr_str in zip(msgs, read_texts, surr_texts, strict=True):
+        replies: List[Tuple[str, List[int] | None]] = []
+        for msg, first, read_str, surr_str in zip(msgs, first_new, read_texts, surr_texts, strict=True):
             s = self.decode_map[msg.uid]
             new_text = read_str[len(surr_str) :]
+            self._find_control_tags(s, first, surr_str, new_text)
             # Streaming chunk: update the decode status
             if len(new_text) > 0 and not new_text.endswith("�"):
                 output_str = s.decoded_str + new_text
@@ -142,8 +175,12 @@ class DetokenizeManager:
                 emit_end = len(output_str)
             incremental_output = output_str[prev_sent:emit_end] if emit_end > prev_sent else ""
             s.sent_offset = max(prev_sent, emit_end)
-            incremental_strs.append(incremental_output)
+            offsets = None
+            if self.control_tags:
+                offsets = [p - prev_sent for p in s.control_pos if p < emit_end]
+                s.control_pos = [p for p in s.control_pos if p >= emit_end]
+            replies.append((incremental_output, offsets))
             if msg.finished:
                 del self.decode_map[msg.uid]
 
-        return incremental_strs
+        return replies
