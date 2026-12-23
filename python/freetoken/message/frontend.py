@@ -61,6 +61,9 @@ class UserReply(BaseFrontendMsg):
     finish_reason: str | None = None
     # The stop string that ended generation (Anthropic reports it as stop_reason='stop_sequence').
     matched_stop: str | None = None
+    # Offsets in incremental_output where a real </think> or <tool_call> token starts; the same tag
+    # spelled out in text is not listed. None when not reported (no such token in the vocabulary).
+    control_offsets: list | None = None
 
 
 @dataclass

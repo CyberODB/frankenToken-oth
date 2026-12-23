@@ -35,6 +35,7 @@ from .reasoning_parser import (
     ATEM_MESSAGE,
     ATEM_RECIPIENT_RE,
     ATEM_START,
+    TAG_MARK,
     atem_hold_len,
     atem_marker_inside,
 )
@@ -2179,17 +2180,20 @@ class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
     Only a ``<tool_call>`` block opens a call.
     The newline after ``<parameter=...>`` and before ``</parameter>`` belongs to the tags.
     A value decodes by its schema type, else as JSON when it parses.
+
+    After ``use_marked_tags`` only a ``<tool_call>`` behind ``TAG_MARK`` (a real token) opens a block; one the
+    model quotes is text. The closing tag needs no mark: it is only looked for inside a block.
     """
 
     toolcall_opener = "<tool_call>"
     _ps_trim = ""
 
-    def __init__(self):
+    def __init__(self, marked: bool = False):
         super().__init__()
-        self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
-        self._ps_outer_open = "<tool_call>"
         self._ps_outer_close = "</tool_call>"
+        self._marked = marked
+        self.bot_token = self._ps_outer_open = (TAG_MARK if marked else "") + "<tool_call>"
         self._ps_invoke_open_prefix = "<function="
         # an opening tag takes the newline after it; without one it still matches in place, once the next char has arrived
         self._ps_invoke_open_re = re.compile(r"<function=([^>]*)>(?:\r?\n|(?!\r?\Z))")
@@ -2199,6 +2203,10 @@ class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
         self._ps_param_close = "\n</parameter>"
         self._ps_reset()
 
+    def use_marked_tags(self) -> None:
+        """Switch to marked mode. Call before any text is fed."""
+        self.__init__(marked=True)
+
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
 
@@ -2206,7 +2214,7 @@ class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
         # one pass of the streaming grammar, so a one-shot parse never disagrees with a stream
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
-        det, chunk, normal, after_call = type(self)(), text, [], False
+        det, chunk, normal, after_call = type(self)(self._marked), text, [], False
         while True:
             result = det.parse_streaming_increment(chunk, tools)
             # the stream drops whitespace-only text after a call (generation.py suppress_ws)
@@ -2228,12 +2236,13 @@ class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
         return _qwen4_schema_type(param_config.get(param_name))
 
     def _ps_convert_value(self, key: str, raw: str) -> Any:
-        return _qwen4_decode_value(raw.replace("\r\n", "\n"), self._ps_param_config.get(key))
+        raw = raw.replace("\r\n", "\n").replace(TAG_MARK, "")
+        return _qwen4_decode_value(raw, self._ps_param_config.get(key))
 
     @staticmethod
     def _json_escape_chunk(text: str) -> str:
         # values keep \n line ends, as the checkpoint's detector does; a chunk never ends in \r, since that may start an end tag
-        return json.dumps(text.replace("\r\n", "\n"), ensure_ascii=False)[1:-1]
+        return json.dumps(text.replace("\r\n", "\n").replace(TAG_MARK, ""), ensure_ascii=False)[1:-1]
 
     # a value ends at "\n</parameter>"; without that newline, at a "</parameter>" that the next tag follows
     _qwen4_value_end = re.compile(r"\r?\n</parameter>|</parameter>(?=\s*(?:<parameter=|</function>))")

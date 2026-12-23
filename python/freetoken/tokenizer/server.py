@@ -233,7 +233,8 @@ def tokenize_worker(
                 sampled_replies = [
                     UserReply(
                         uid=msg.uid,
-                        incremental_output=reply,
+                        incremental_output=text,
+                        control_offsets=control_offsets,
                         finished=msg.finished,
                         finish_reason=msg.finish_reason,
                         matched_stop=msg.matched_stop,
@@ -247,7 +248,7 @@ def tokenize_worker(
                         gpu_mem_bytes=msg.gpu_mem_bytes,
                         timings=msg.timings,
                     )
-                    for msg, reply in zip(detokenize_msg, replies, strict=True)
+                    for msg, (text, control_offsets) in zip(detokenize_msg, replies, strict=True)
                 ]
 
             # An error reply and a client abort are both terminal for their uid, and neither

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ except Exception:  # pragma: no cover — jinja2 always ships with transformers
 from .function_call_parser import FunctionCallParser, TOOLS_TAG_LIST, ToolCallItem
 from .reasoning_parser import (
     DSV4_SPECIAL_TOKENS,
+    TAG_MARK,
     ReasoningParser,
     build_reasoning_parser,
     strip_special_tokens,
@@ -510,18 +512,63 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     return build_reasoning_parser(state.config, force_reasoning)
 
 
-def _split_reasoning(text: str, spec: GenSpec, state: Any) -> tuple[str, str]:
+def _reads_marked_tags(state: Any) -> bool:
+    """Whether the configured parsers can tell a real control token from its spelled-out text (qwen4 only)."""
+    return (
+        getattr(state.config, "reasoning_parser", None) == "qwen4"
+        and getattr(state.config, "tool_call_parser", None) in ("qwen4", None)
+    )
+
+
+def _mark_tags(ack: Any) -> str:
+    """The ack's text with TAG_MARK before every real ``</think>`` / ``<tool_call>`` token."""
+    text = ack.incremental_output
+    parts, last = [], 0
+    for pos in getattr(ack, "control_offsets", None) or ():
+        parts += (text[last:pos].replace(TAG_MARK, ""), TAG_MARK)
+        last = pos
+    return "".join(parts) + text[last:].replace(TAG_MARK, "")
+
+
+# A reply that ends in tool calls whose <tool_call> tags are spelled out, starting on a line of their own.
+_SPELLED_CALLS = re.compile(
+    r"(?:\A|(?<=\n))[ \t]*(?:<tool_call>\s*<function=(?:(?!</?tool_call>).)*</tool_call>\s*)+\Z", re.DOTALL
+)
+
+
+def _spelled_tool_calls(content: str, spec: GenSpec, state: Any) -> tuple[str, list[ToolCallItem]] | None:
+    """For a marked reply that ended by itself without a real call: ``(text before, calls)`` when it ends in
+    complete calls written with spelled-out tags. A model that means a call sometimes writes it that way."""
+    m = _SPELLED_CALLS.search(content) if spec.parse_tools else None
+    if m is None:
+        return None
+    parser = _make_tool_parser(spec, state)
+    calls = parser.parse_non_stream(m.group()).calls
+    known = {tool.function.name for tool in parser.tools}
+    return (content[: m.start()], calls) if calls and all(c.name in known for c in calls) else None
+
+
+def _split_reasoning(
+    text: str, spec: GenSpec, state: Any, *, marked: bool = False, ended: bool = False
+) -> tuple[str, str]:
     """Return ``(reasoning, content)``. A no-op (``("", text)``) when no reasoning
-    parser is configured, preserving the original behavior for other models."""
+    parser is configured, preserving the original behavior for other models.
+    ``marked``: real tags carry TAG_MARK. ``ended``: the model stopped by itself."""
     parser = _make_reasoning_parser(spec, state)
     if parser is None:
         return "", text
+    if marked:
+        parser.detector.use_marked_tags()
+        if ended and parser.detector._in_reasoning and parser.detector.think_end_token not in text:
+            return parser.detector.split_spelled_end(text)
     return parser.parse_non_stream(text)
 
 
 def _leaked_special_tokens(state: Any) -> list[str]:
-    """Special-token strings to strip from output. Empty (no-op) unless the dsv4
-    reasoning parser is configured, so non-dsv4 output is untouched."""
+    """Strings to strip from output: the dsv4 special tokens, or the internal tag mark when
+    the qwen4 parsers read it. Empty (no-op) for every other family."""
+    if _reads_marked_tags(state):
+        return [TAG_MARK]
     return DSV4_SPECIAL_TOKENS if getattr(state.config, "reasoning_parser", None) == "deepseekv32" else []
 
 
@@ -541,12 +588,16 @@ def _parse_tool_response(
     text: str,
     spec: GenSpec,
     state: Any,
+    *,
+    marked: bool = False,
 ) -> tuple[str, list[ToolCallItem]] | None:
     if not spec.parse_tools:
         return None
     if not any(tag in text for tag in TOOLS_TAG_LIST):
         return None
     parser = _make_tool_parser(spec, state)
+    if marked:
+        parser.detector.use_marked_tags()
     result = parser.parse_non_stream(text)
     if not result.calls:
         return None
@@ -843,7 +894,11 @@ async def _acks_with_think_budget(
         except AttributeError:
             pass
     forward[uid] = new_uid  # abort_user(uid) from the disconnect handler now frees new_uid too
-    yield _AckView(None, incremental_output=CLOSE_LINE + THINK_END)
+    # This </think> is real: the new prompt carries it as a token. Marked only if the engine reports tags at all.
+    reported = getattr(ack, "control_offsets", None) is not None
+    yield _AckView(
+        None, incremental_output=CLOSE_LINE + THINK_END, control_offsets=[len(CLOSE_LINE)] if reported else None
+    )
     done = False
     try:
         async with contextlib.aclosing(state.wait_for_ack(new_uid)) as acks:
@@ -970,6 +1025,9 @@ async def _generate_events_impl(
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
+    can_mark = _reads_marked_tags(state)
+    marked = False  # on from the first ack that reports where the real tags are
+    routed: list[str] = []  # marked mode: all content, for the spelled-out-call check at the end
     async for ack in _acks_with_think_budget(uid, spec, state, reasoning_parser):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -979,7 +1037,12 @@ async def _generate_events_impl(
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
             usage.timings = timings
-        content_delta = ack.incremental_output
+        if can_mark and not marked and getattr(ack, "control_offsets", None) is not None:
+            marked = True
+            for parser in (reasoning_parser, tool_parser):
+                if parser is not None:
+                    parser.detector.use_marked_tags()
+        content_delta = _mark_tags(ack) if marked else ack.incremental_output
         if reasoning_parser is not None and content_delta:
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
             if reasoning_delta:
@@ -988,6 +1051,8 @@ async def _generate_events_impl(
                     yield ReasoningDelta(stripped_reasoning)
         if content_delta:
             if tool_parser is not None:
+                if marked:
+                    routed.append(content_delta)
                 for ev in _route_tool_text(content_delta):
                     yield ev
             elif parse_tools:
@@ -999,6 +1064,9 @@ async def _generate_events_impl(
             engine_matched_stop = getattr(ack, "matched_stop", None)
             break
 
+    # The model stopped by itself: not cut by a length limit or a stop string.
+    ended = engine_finish_reason in (None, "stop") and engine_matched_stop is None
+
     # Drain residue held in the reasoning parser (a deferred tool block, or a
     # trailing partial token) so it is not silently dropped.
     if reasoning_parser is not None:
@@ -1007,8 +1075,12 @@ async def _generate_events_impl(
             stripped_reasoning = strip_special_tokens(flush_reasoning, specials)
             if stripped_reasoning:
                 yield ReasoningDelta(stripped_reasoning)
+        if ended and marked:
+            flush_content += reasoning_parser.detector.late_answer()
         if flush_content:
             if tool_parser is not None:
+                if marked:
+                    routed.append(flush_content)
                 for ev in _route_tool_text(flush_content):
                     yield ev
             elif parse_tools:
@@ -1043,6 +1115,13 @@ async def _generate_events_impl(
             stripped = strip_special_tokens(residual, specials)
             if stripped and not (stripped.strip() == "" and suppress_ws):
                 yield ContentDelta(stripped)
+        if marked and ended and not calls_emitted:
+            for item in (_spelled_tool_calls("".join(routed), spec, state) or ("", []))[1]:
+                yield ToolCallStart(tool_index=calls_emitted, name=item.name)
+                yield ToolCallsDelta(
+                    [ToolCallItem(tool_index=calls_emitted, name=item.name, parameters=item.parameters)]
+                )
+                calls_emitted += 1
         if calls_emitted and finish_reason != "length":
             finish_reason = "tool_calls"
     else:
@@ -1075,6 +1154,8 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     timings: dict[str, Any] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
+    can_mark = _reads_marked_tags(state)
+    marked = False
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -1083,17 +1164,21 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens += ack.cached_tokens
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
-        full_content += ack.incremental_output
+        marked = marked or (can_mark and getattr(ack, "control_offsets", None) is not None)
+        full_content += _mark_tags(ack) if marked else ack.incremental_output
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
             break
 
-    reasoning_text, content_text = _split_reasoning(full_content, spec, state)
+    ended = engine_finish_reason in (None, "stop") and engine_matched_stop is None
+    reasoning_text, content_text = _split_reasoning(full_content, spec, state, marked=marked, ended=ended)
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
     tool_calls: list[ToolCallItem] = []
-    parsed = _parse_tool_response(content_text, spec, state)
+    parsed = _parse_tool_response(content_text, spec, state, marked=marked)
+    if parsed is None and marked and ended:
+        parsed = _spelled_tool_calls(content_text, spec, state)
     if parsed is not None:
         content_text, tool_calls = parsed
         if finish_reason != "length":

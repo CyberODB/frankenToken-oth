@@ -41,6 +41,11 @@ DSV4_SPECIAL_TOKENS: List[str] = [
 ]
 
 
+# Put before each real </think> or <tool_call> token (generation.py, qwen4 only), so the parsers can tell it from the
+# same tag spelled out in text. A Unicode noncharacter, reserved for internal use; always stripped before output.
+TAG_MARK = "\ufdd0"
+
+
 def strip_special_tokens(text: str, tokens: List[str]) -> str:
     """Remove special-token strings that leaked through the decode.
 
@@ -441,7 +446,13 @@ class Qwen4ReasoningParser(BaseReasoningParser):
     The prompt opens ``<think>``, or pre-closes it when thinking is off, so the output never opens a block.
     With ``force_reasoning`` the output is reasoning up to the first ``</think>`` and content after it; without it, all content.
     Any other tag is text, and nothing is stripped.
+
+    After ``use_marked_tags`` only a ``</think>`` behind ``TAG_MARK`` (a real token) closes; one the model quotes is text.
     """
+
+    # a spelled-out </think> that opens a line, with an answer after it
+    _spelled_end = re.compile(r"(?:\A|(?<=\n))[ \t]*</think>(?=\s*\S)")
+    _seen: Optional[List[str]] = None  # reasoning so far; kept only in marked mode, for late_answer
 
     def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
         super().__init__(
@@ -450,6 +461,25 @@ class Qwen4ReasoningParser(BaseReasoningParser):
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
         )
+
+    def use_marked_tags(self) -> None:
+        self.think_end_token = TAG_MARK + THINK_END_TOKEN
+        self._seen = []
+
+    def split_spelled_end(self, text: str) -> Tuple[str, str]:
+        """``(reasoning, answer)`` at the last spelled-out ``</think>`` that opens a line; no such tag, no answer.
+        For a reply that ended by itself without a real ``</think>``."""
+        last = None
+        for last in self._spelled_end.finditer(text):
+            pass
+        return (text[: last.start()], text[last.end() :]) if last else (text, "")
+
+    def late_answer(self) -> str:
+        """Streaming, after ``flush``: the answer behind a spelled-out ``</think>``. It was already streamed as
+        reasoning, since only the end of the reply shows that no real ``</think>`` was coming."""
+        if not self._in_reasoning or not self._seen:
+            return ""
+        return self.split_spelled_end("".join(self._seen))[1]
 
     def detect_and_parse(self, text: str) -> ReasoningParseResult:
         if not self._in_reasoning:
@@ -460,6 +490,8 @@ class Qwen4ReasoningParser(BaseReasoningParser):
     def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
         if not self._in_reasoning:
             return ReasoningParseResult(normal_text=new_text)
+        if self._seen is not None:
+            self._seen.append(new_text)
         text = self._buffer + new_text
         reasoning, end, content = text.partition(self.think_end_token)
         if end:
