@@ -1,9 +1,11 @@
 @echo off
-rem ROCm shim for FreeToken Desktop: sets MSVC + ROCm env, then runs the ROCm-fork ft.
-rem For "serve" it adds --cuda-graph-max-bs %FT_GRAPH_MAX_BS% before the caller's args (default auto = no flag).
+rem Runs pytest in the ROCm fork env (same setup as ft.cmd), on the tree this script sits in. Usage: ft-pytest.cmd <pytest args>
+rem The GPU is hidden, so GPU tests skip themselves: on 2026-12-23 the PC blue-screened during a GPU test run.
+rem FT_TEST_GPU=1 lets the tests use the GPU; first stop anything else that uses it.
 setlocal
 set "REPO=E:\freetoken-rocm"
-set "SRC=E:\freetoken-024"
+for %%I in ("%~dp0..") do set "SRC=%%~fI"
+if not "%FT_TEST_GPU%"=="1" (set "HIP_VISIBLE_DEVICES=-1" & set "CUDA_VISIBLE_DEVICES=-1")
 set "PYTHONPATH=%SRC%\python"
 set "FREETOKEN_ROCM_ARCH=gfx1201"
 set "CPATH=%REPO%\.venv\Lib\site-packages\_rocm_sdk_devel\include"
@@ -21,6 +23,6 @@ set "TVM_FFI_CACHE_DIR=%SRC%\.tvm-ffi-cache"
 set "PATH=%ROCM%\bin;%REPO%\.venv\Lib\site-packages\_rocm_sdk_libraries\bin;%REPO%\.venv\Scripts;%PATH%"
 set "CC=%ROCM%\lib\llvm\bin\clang-cl.exe"
 cd /d "%SRC%"
-rem 2026-11-23: runs pytest in the ROCm fork env (same setup as ft.cmd). Usage: ft-pytest.cmd <pytest args>
+if "%FT_TEST_GPU%"=="1" (echo [ft-pytest] %SRC%, GPU ON) else (echo [ft-pytest] %SRC%, GPU hidden)
 "%REPO%\.venv\Scripts\python.exe" -m pytest %*
 exit /b %ERRORLEVEL%
