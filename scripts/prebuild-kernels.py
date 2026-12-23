@@ -1,26 +1,26 @@
 """Build the JIT kernels a GGUF model on this ROCm setup needs, so the first start doesn't compile them. Run by win-rocm-build.cmd.
 
-The kernel cache is keyed by absolute source paths: every checkout needs its own build, a copied cache is never used.
+ggml and octave are cached by absolute source path, so every checkout needs its own build; the others are cached by content in ~/.cache/freetoken/jit and shared.
 """
 
 import time
 
 import torch  # noqa: F401  (loads the ROCm runtime DLLs first)
 
-from freetoken.kernel import _cpu_moe, ggml, octave, radix
-from freetoken.kernel.fast_index_copy import _jit_fast_index_copy_multi_module
-from freetoken.kernel.index import _jit_index_module, num_splits_for
-from freetoken.kernel.store import _jit_store_module
+from freetoken.kernel import _cpu_moe, ggml, jit, octave
+from freetoken.kernel.fast_index_copy import _fast_index_copy_multi_fn
+from freetoken.kernel.index import _index_fn
+from freetoken.kernel.store import _store_fn
 
 # Row sizes and block counts seen in the cache of the live Qwen4-35B-A3B setup.
 BUILDS = {
     "ggml": ggml._module,
     "octave": octave.module,
-    "radix": radix._load_radix_module,
-    **{f"index {n}": lambda n=n: _jit_index_module(n, num_splits=num_splits_for(n)) for n in (256, 4096)},
-    **{f"store {n}": lambda n=n: _jit_store_module(n) for n in (1024, 2048)},
+    "host": jit.host,
+    **{f"index {n}": lambda n=n: _index_fn(n) for n in (256, 4096)},
+    **{f"store {n}": lambda n=n: _store_fn(n) for n in (1024, 2048)},
     **{
-        f"fast_index_copy {b}": lambda b=b: _jit_fast_index_copy_multi_module(num_threads=1024, blocks_per_bank=b)
+        f"fast_index_copy {b}": lambda b=b: _fast_index_copy_multi_fn(num_threads=1024, blocks_per_bank=b)
         for b in (8, 64)
     },
 }

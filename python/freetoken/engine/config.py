@@ -102,6 +102,10 @@ class EngineConfig:
     # (layer, step) and sizes the staging (that many rows of the widest expert, per bank).
     moe_locked_fetch: float = -1.0
     moe_locked_max_fetch: int = 8
+    # --moe-host-pool, where --tp > 1 splits the routed experts: "rank" keeps a host bank and a CPU pool per rank;
+    # "numa" keeps one host bank per NUMA node (the slices of the node's GPUs, bound to the node and shared by them) and
+    # one CPU pool there.
+    moe_host_pool: str = "rank"
     # 2026-11-23 (win-rocm fork): the `ft bench bw` profile file this engine reads for every auto split (fetch shares, pin
     # share), instead of the newest one in the cache. A card that names one keeps its fetch behavior when the cache's
     # profile is re-benched. Same as FREETOKEN_BENCHBW_PATH, as a serve flag so a card's args can carry it.

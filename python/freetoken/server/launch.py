@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from freetoken.distributed import DistributedInfo
-from freetoken.utils import init_logger
+from freetoken.utils import init_logger, limit_torch_threads
 from freetoken.utils.misc import trim_working_set
 
 if TYPE_CHECKING:
@@ -114,6 +114,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
 
         trim_working_set("after load")
 
+        limit_torch_threads()
         if args.silent_output:
             logging.disable(logging.INFO)
 
