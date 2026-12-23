@@ -31,6 +31,7 @@ from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_c
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
 from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
+from freetoken.utils.misc import trim_working_set
 
 from .config import EngineConfig
 from .decode_prof import decode_profiler
@@ -641,6 +642,7 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
+        trim_working_set("before the expert banks")  # the mapped GGUF pages of everything loaded above
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if hasattr(self.model, "prepare_for_runtime"):
@@ -685,6 +687,7 @@ class Engine:
         )
 
         # ======================= Linear (GatedDeltaNet) state initialization ========================
+        trim_working_set("before the GDN state pool")  # RAM is lowest from here through graph capture
         linear_group = config.model_config.linear_attention_group()
         if linear_group is not None:
             from freetoken.kvcache.linear_state_pool import LinearStatePool

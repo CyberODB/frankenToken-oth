@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from freetoken.distributed import DistributedInfo
 from freetoken.utils import init_logger
+from freetoken.utils.misc import trim_working_set
 
 if TYPE_CHECKING:
     from .args import ServerArgs
@@ -53,30 +54,6 @@ def _run_tokenize_worker(detach: bool, **kwargs) -> None:
     from freetoken.tokenizer import tokenize_worker
 
     tokenize_worker(**kwargs)
-
-
-def _trim_working_set_after_load() -> None:
-    """Windows: drop this process's working set once after load (EmptyWorkingSet).
-
-    Loading leaves several GiB of clean, file-backed GGUF pages (the np.memmap views) in the
-    working set, and Windows counts them as in use, not available, until it trims them under
-    pressure. gpu-guard kills the engine on low *available* RAM first, so trim them now.
-    Measured 2026-12-11: available RAM 4.1 -> 8.5 GiB, decode unaffected (pages it needs fault back
-    in from standby). Best-effort; FREETOKEN_TRIM_AFTER_LOAD=0 turns it off.
-    """
-    if os.name != "nt" or os.environ.get("FREETOKEN_TRIM_AFTER_LOAD", "1") == "0":
-        return
-    try:
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32")
-        psapi = ctypes.WinDLL("psapi")
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
-        ok = psapi.EmptyWorkingSet(kernel32.GetCurrentProcess())
-        init_logger(__name__).info(f"trimmed working set after load (EmptyWorkingSet ok={bool(ok)})")
-    except Exception as exc:  # noqa: BLE001 -- a nicety; never block serving
-        init_logger(__name__).warning(f"working-set trim after load failed: {exc}")
 
 
 def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
@@ -135,7 +112,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             # would otherwise push onto a queue nobody reads for the server's lifetime.
             set_progress_sink(None)
 
-        _trim_working_set_after_load()
+        trim_working_set("after load")
 
         if args.silent_output:
             logging.disable(logging.INFO)
