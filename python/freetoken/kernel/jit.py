@@ -40,7 +40,12 @@ def host() -> Module:
 
     path = importlib.util.find_spec("freetoken.kernel._host").origin
     if path.endswith(".pyd"):  # a DLL, but load_module picks its loader by extension and knows no .pyd
-        return tvm_ffi.get_global_func("ffi.Module.load_from_file.so")(path, "so")
+        from tvm_ffi import _ffi_api
+
+        module = tvm_ffi.get_global_func("ffi.Module.load_from_file.so")(path, "so")
+        # as load_module does: functions we cached must not outlive the DLL that frees them, or Python crashes at exit
+        _ffi_api.ModuleGlobalsAdd(module)
+        return module
     return tvm_ffi.load_module(path)
 
 
