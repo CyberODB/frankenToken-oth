@@ -2,7 +2,7 @@
 rem ROCm/Windows rebuild: C++ extensions (setup.py build_ext --inplace), then the ggml JIT kernels.
 setlocal
 set "REPO=E:\freetoken-rocm"
-set "SRC=E:\freetoken-024"
+for %%I in ("%~dp0..") do set "SRC=%%~fI"
 set "PYTHONPATH=%SRC%\python"
 set "FREETOKEN_ROCM_ARCH=gfx1201"
 set "CPATH=%REPO%\.venv\Lib\site-packages\_rocm_sdk_devel\include"
