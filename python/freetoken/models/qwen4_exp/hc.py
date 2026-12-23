@@ -10,6 +10,7 @@ back at the store, so they agree to fp32 rounding.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -24,6 +25,11 @@ from freetoken.layers import BaseOP, LinearReplicated
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
+
+# FT_HC_ROW2=1: a lone decode row goes through the up GEMM as two equal rows. On RDNA4 ggml's 1-column
+# kernel is slower than its 2-column one on this tall, narrow weight (8192 x 256, Q8_0 and Q4_K), and
+# both return the same bits. Read once, because decode graphs are captured.
+_ROW2 = os.environ.get("FT_HC_ROW2", "0") == "1"
 
 
 def grouped_plus_one_rms_norm(
@@ -123,7 +129,11 @@ class GatedResidual(BaseOP):
     def _mix_kernel(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         lora, s = self._down(rn)
-        gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))
+        rows = R.shape[0]
+        if _ROW2 and rows == 1:
+            # hc_silu writes the row twice, so the pair costs no extra launch
+            lora = lora.expand(2, -1)
+        gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))[:rows]
         return hc_gate_mix(rn, gate, self.hc_count), s
 
     def _mix_torch(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:

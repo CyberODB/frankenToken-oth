@@ -136,6 +136,60 @@ def test_hc_merged_gemm_layout_and_top_level_mixer():
     assert torch.allclose(x, ref_x, rtol=1e-5, atol=1e-6)
 
 
+@requires_cuda
+def test_hc_row2_returns_the_same_bits(monkeypatch):
+    """FT_HC_ROW2 only changes which ggml kernel a lone row takes, eager and in a replayed graph."""
+    from freetoken.kernel import ggml
+    from freetoken.models.qwen4_exp import hc as hc_module
+
+    q8_0 = 8
+    config = _config()
+    args = SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=256, ple_state_width=8192)
+    hc = GatedResidual(SimpleNamespace(qwen4_args=args, rms_norm_eps=config.rms_norm_eps, quant=config.quant))
+    gen = torch.Generator("cuda").manual_seed(3)
+
+    def rand(*shape, scale):
+        return (torch.randn(shape, generator=gen, device="cuda") * scale).bfloat16()
+
+    hc.hc_norm.weight = rand(8192, scale=0.1)
+    hc.input_mix_weight_down_block_inject.weight = rand(272, 8192, scale=0.05)
+    blocks = torch.randint(0, 256, (8192, 256 // 32, 34), generator=gen, device="cuda", dtype=torch.uint8)
+    scales = torch.rand(8192, 256 // 32, 1, generator=gen, device="cuda") * 4e-3 + 2e-3
+    blocks[..., :2] = scales.half().contiguous().view(torch.uint8)
+    up = blocks.reshape(8192, -1)
+    seen = []
+
+    def forward(x):
+        seen.append(x.shape[0])
+        return ggml.mul_mat(up, q8_0, x)
+
+    monkeypatch.setattr(hc.input_mix_weight_up, "forward", forward)
+
+    R = rand(1, 8192, scale=1.0)
+    outs, graphs = [], []
+    for row2 in (False, True):
+        monkeypatch.setattr(hc_module, "_ROW2", row2)
+        hc.mix(R)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs.append(hc.mix(R))
+        graphs.append(graph)
+    assert seen == [1, 1, 2, 2]
+    for scale in (0.01, 1.0, 30.0):
+        R.copy_(rand(1, 8192, scale=scale))
+        for graph in graphs:
+            graph.replay()
+        torch.cuda.synchronize()
+        for plain, paired in zip(*outs):
+            assert plain.shape == paired.shape and plain.isfinite().all()
+            assert torch.equal(plain, paired)
+        monkeypatch.setattr(hc_module, "_ROW2", True)
+        assert torch.equal(hc.mix(R)[0], outs[0][0])
+    two = rand(2, 8192, scale=1.0)
+    hc.mix(two)
+    assert seen[-1] == 2
+
+
 # --------------------------------------------------------------------------------------
 # PLE
 # --------------------------------------------------------------------------------------
