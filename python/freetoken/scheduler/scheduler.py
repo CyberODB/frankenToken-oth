@@ -530,6 +530,8 @@ class Scheduler(SchedulerIOMixin):
             counts.append(n)
             if msg.finished:
                 finished.append(req)
+        # first the boundaries inside this step, while the pool still holds the state from before it (FT_DECODE_CKPT)
+        self.cache_manager.freeze_verified_boundaries(batch.reqs, counts)
         # before any finish free: the hybrid finish donates the live GDN slot the commit writes
         self.engine.commit_verify(batch.reqs, counts, output.next_tokens_gpu)
         # the last committed token is pending at cached_len, like a decode step's sampled token
@@ -1121,6 +1123,8 @@ class Scheduler(SchedulerIOMixin):
             self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
         if batch.phase == "verify":
             return self.spec.verify_step(batch, sample_args)
+        if not batch.is_prefill:
+            self.cache_manager.freeze_decode_boundaries(batch.reqs)
         forward_output = self.engine.forward_batch(batch, sample_args)
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)

@@ -83,6 +83,7 @@ class CacheManager:
         states = getattr(swa_pool, "window_states", ()) if swa_pool is not None else ()
         self.windows = (sliding_window_size, *(spec.window for spec in states)) if sliding_window_size else ()
         self.is_hybrid = type == "hybrid_radix"
+        self.decode_ckpt = self.is_hybrid and os.environ.get("FT_DECODE_CKPT", "0") == "1"
         self.is_swa = type == "swa_radix"
         # swa_paged: this SWA model drives the global-paged swa pool -- true for BOTH the naive
         # (NaivePrefixCache, no reuse) and radix (SWARadixCache) paths. Gates the swa slot
@@ -280,6 +281,45 @@ class CacheManager:
             f"GDN bank: commit attached {len(tracks) - len(dropped)} of {len(tracks)} "
             f"boundaries {[length for length, _ in tracks]} up to {upto}"
             + (f", refused bank slots {dropped}" if dropped else ""))
+
+    # ------------------------------------------------------------------ decode checkpoints
+    # ROCm fork 2026-12-23, FT_DECODE_CKPT=1 (off by default). A finished reply was only resumable when its length was
+    # an exact x64, so the next turn (tool result) re-read the whole reply. These keep the newest x64 boundary the reply
+    # crossed in the ping-pong slots, which are idle during decode; the finish donates it as it does any pending freeze.
+    def _next_freeze_slot(self, req: Req, length: int) -> int:
+        """Claim the ping-pong slot for a freeze at ``length``; the previous pending freeze is superseded."""
+        dst = req.mamba_ping_pong[req.mamba_next_track_idx]
+        req.mamba_last_track_seqlen = length
+        req.mamba_next_track_idx = 1 - req.mamba_next_track_idx
+        return dst
+
+    def freeze_decode_boundaries(self, reqs: List[Req]) -> None:
+        """One-row decode: the live state stands at cached_len until this step's kernels run. Call on the engine stream before them."""
+        if not self.decode_ckpt:
+            return
+        for r in reqs:
+            if r.mamba_ping_pong is not None and r.cached_len > 0 and r.cached_len % max(64, self.page_size) == 0:
+                self.linear_state_pool.copy_from(r.linear_slot_idx, self._next_freeze_slot(r, r.cached_len))
+
+    def freeze_verified_boundaries(self, reqs: List[Req], counts: List[int]) -> None:
+        """Draft-verify step: request i just committed ``counts[i]`` tokens (cached_len already moved) and the pool has not.
+        The scratch still holds every row, so the state at a boundary INSIDE the step is replayed into the freeze slot.
+        Call before ``commit_verify``: the copy needs the state from before this step."""
+        if not self.decode_ckpt:
+            return
+        pool = self.linear_state_pool
+        # scratch rows go by batch position, so requests without a boundary replay one row into the padding slot
+        slots, upto = [pool.padding_slot] * len(reqs), [1] * len(reqs)
+        crossed = False
+        for i, (r, n) in enumerate(zip(reqs, counts)):
+            start, boundary = r.cached_len - n, align_down(r.cached_len, max(64, self.page_size))
+            if r.mamba_ping_pong is None or boundary <= start:
+                continue
+            slots[i], upto[i] = self._next_freeze_slot(r, boundary), boundary - start
+            pool.copy_from(r.linear_slot_idx, slots[i])
+            crossed = True
+        if crossed:
+            pool.commit_verify(slots, upto)
 
     def snapshot_toolcall_anchor(self, reqs: List[Req]) -> None:
         """Freeze each decoding request's GDN state at its tool-call anchor, into the ping-pong

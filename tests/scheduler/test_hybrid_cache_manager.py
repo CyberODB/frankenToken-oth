@@ -407,6 +407,80 @@ def test_archive_lands_in_the_list_the_continuation_already_carries():
     assert chunk2.mamba_host_tracks == chunk1.mamba_host_tracks == [(64, chunk2.mamba_host_tracks[0][1])]
 
 
+class _SumScratch:
+    """Stands in for LinearVerifyScratch: a slot's state is the sum of the tokens it has read, so a freeze at the wrong row shows."""
+
+    def __init__(self):
+        self.rows = None
+
+    def commit(self, pool, slots, counts):
+        for i, (slot, n) in enumerate(zip(slots, counts)):
+            pool.recurrent_states[:, slot] += self.rows[i, :n].sum()
+
+
+def _reply_request(cm, pool, pt, ids, prompt_len, table_idx):
+    """A request in decode: ``prompt_len`` tokens read, the next one pending; its live state is their sum."""
+    mr = cm.match_req(_pend(ids[:prompt_len + 1]))
+    assert mr.cuda_handle.cached_len == 0
+    pt[table_idx, :512] = torch.arange(512, dtype=torch.int32) + 1000 * (table_idx + 1)
+    req = Req(input_ids=torch.tensor(ids[:prompt_len + 1], dtype=torch.int32), table_idx=table_idx, cached_len=prompt_len,
+              output_len=300, uid=table_idx, sampling_params=SamplingParams(), cache_handle=mr.cuda_handle)
+    req.linear_slot_idx, req.mamba_ping_pong = pool.alloc(1)[0], tuple(pool.alloc(2))
+    pool.recurrent_states[:, req.linear_slot_idx] = float(sum(ids[:prompt_len]))
+    cm.lock(mr.cuda_handle)
+    return req
+
+
+@pytest.mark.parametrize("lookahead", [False, True], ids=["plain-keys", "mtp-pair-keys"])
+def test_a_finished_reply_resumes_from_its_last_boundary(monkeypatch, lookahead):
+    """FT_DECODE_CKPT: two replies decoded by draft steps of 1-4 tokens; the next turn resumes at the last x64 inside each
+    reply, from a state that read exactly that many tokens, though no step ended on the boundary by design."""
+    monkeypatch.setenv("FT_DECODE_CKPT", "1")
+    pool, pt = _pool(num_slots=16), torch.zeros(4, 512, dtype=torch.int32)
+    cm = CacheManager(64, 64, pt, "hybrid_radix", linear_state_pool=pool, radix_lookahead=lookahead)
+    pool.verify_scratch, pool._verify_handlers = _SumScratch(), {}
+    all_ids = [[(7 * i + 3) % 50 + 1 for i in range(400)], [(11 * i + 5) % 60 + 1 for i in range(400)]]
+    reqs = [_reply_request(cm, pool, pt, ids, p, t) for t, (ids, p) in enumerate(zip(all_ids, (70, 101)))]
+    steps = [(3, 4), (4, 1), (2, 3), (4, 4), (1, 2)] * 9       # 126 tokens for each request
+    for counts in steps:
+        rows = torch.zeros(2, 4)
+        for i, (r, n) in enumerate(zip(reqs, counts)):
+            c = r.cached_len
+            rows[i] = torch.tensor(all_ids[i][c : c + 4], dtype=torch.float32)
+            r.append_host(torch.tensor(all_ids[i][c + 1 : c + 1 + n], dtype=torch.int32))
+            r.commit_pending(n)
+        pool.verify_scratch.rows = rows
+        cm.freeze_verified_boundaries(reqs, counts)
+        pool.commit_verify([r.linear_slot_idx for r in reqs], counts)
+    for r, ids in zip(reqs, all_ids):
+        assert pool.recurrent_states[:, r.linear_slot_idx].unique().tolist() == [float(sum(ids[: r.cached_len]))], "live state untouched"
+        cm.cache_req(r, finished=True)
+    for r, ids in zip(reqs, all_ids):
+        boundary = r.cached_len // 64 * 64
+        assert r.cached_len % 64, "the finish itself is not a boundary, so this only passes through the freeze"
+        hit = cm.match_req(_pend(ids[: r.cached_len + 20]))
+        assert hit.cuda_handle.cached_len == boundary
+        assert pool.recurrent_states[:, hit.mamba_value].unique().tolist() == [float(sum(ids[:boundary]))]
+
+
+def test_one_row_decode_freezes_on_the_boundary(monkeypatch):
+    """Without drafts the live state passes every length, so the copy is taken when it stands on a x64 one; off, nothing is claimed."""
+    pool, pt = _pool(num_slots=16), torch.zeros(4, 512, dtype=torch.int32)
+    ids = [(7 * i + 3) % 50 + 1 for i in range(400)]
+    cm = CacheManager(64, 64, pt, "hybrid_radix", linear_state_pool=pool)
+    req = _reply_request(cm, pool, pt, ids, 128, 0)
+    cm.freeze_decode_boundaries([req])
+    assert req.mamba_last_track_seqlen is None, "off by default"
+    cm.decode_ckpt = True
+    cm.freeze_decode_boundaries([req])
+    assert req.mamba_last_track_seqlen == 128
+    frozen = req.mamba_ping_pong[1 - req.mamba_next_track_idx]
+    assert torch.equal(pool.recurrent_states[:, frozen], pool.recurrent_states[:, req.linear_slot_idx])
+    req.cached_len = 129
+    cm.freeze_decode_boundaries([req])
+    assert req.mamba_last_track_seqlen == 128
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

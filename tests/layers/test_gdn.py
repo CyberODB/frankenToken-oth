@@ -142,7 +142,14 @@ def test_prefill_decode_and_verify_match_reference(monkeypatch, ratio, output_ga
         want = _ref_out(ref, torch.cat([h, rows[i]]))[-(K + 1):]
         torch.testing.assert_close(ver[i].float(), want, rtol=RTOL, atol=ATOL)
     accepted = [1, 2, K + 1]
-    ctx.linear_state_pool.commit_verify([r.table_idx for r in reqs], accepted)
+    # FT_DECODE_CKPT replays a prefix of the step into another slot first: with the same count it is the live commit bit for bit,
+    # rows sharing the padding slot are fine, and the live commit after it is not disturbed (checked by the decode below)
+    pool = ctx.linear_state_pool
+    pool.copy_from(reqs[2].table_idx, 7)
+    pool.commit_verify([pool.padding_slot, pool.padding_slot, 7], [1, 1, accepted[2]])
+    pool.commit_verify([r.table_idx for r in reqs], accepted)
+    assert torch.equal(pool.recurrent_states[:, 7], pool.recurrent_states[:, reqs[2].table_idx])
+    assert torch.equal(pool.conv_states[:, 7], pool.conv_states[:, reqs[2].table_idx])
     seqs = [torch.cat([h, rows[i, :n]]) for i, (h, n) in enumerate(zip(seqs, accepted))]
 
     last = torch.randn(len(lengths), HIDDEN, device=DEV, dtype=torch.bfloat16)
