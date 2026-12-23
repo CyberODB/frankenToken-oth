@@ -60,24 +60,10 @@ class _ThreadedReader:
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="gguf-read")
         self._jobs: list = []
 
-    def _handle(self, path: str):
-        files = self._local.__dict__.setdefault("files", {})
-        if path not in files:
-            files[path] = open(path, "rb", buffering=0)
-        return files[path]
-
     def _read(self, path: str, offset: int, addr: int, nbytes: int) -> None:
-        import ctypes
+        from freetoken.utils.direct_read import read_exact
 
-        f = self._handle(path)
-        f.seek(offset)
-        mv = memoryview((ctypes.c_char * nbytes).from_address(addr)).cast("B")
-        done = 0
-        while done < nbytes:
-            got = f.readinto(mv[done:])
-            if not got:
-                raise OSError(f"{path}: short read at {offset + done} ({done} of {nbytes} bytes)")
-            done += got
+        read_exact(self._local.__dict__.setdefault("files", {}), path, offset, addr, nbytes)
 
     def read(self, path: str, offset: int, dst: torch.Tensor) -> None:
         assert dst.is_contiguous()
