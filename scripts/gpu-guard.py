@@ -36,6 +36,7 @@ Profiles (--profile or env FT_GUARD_PROFILE, default "debug"; explicit flags/env
   debug   strict, for GPU/expert/layer debugging where a crash is likely: free VRAM 0.2, RAM 0.7, commit 2.0 GiB, 2 samples
   normal  everyday model serving (Hermes chat): VRAM 0.15, RAM 0.4, commit 0.75 GiB, 4 samples in a row (fires less);
           plus a soft RAM floor of 1.0 GiB that only counts while Pages Input/sec >= 2000 (real paging, not just low RAM)
+  stretch TEST RUNS ONLY (2026-12-18): VRAM 0.15, RAM 0.25, commit 0.75 GiB, 6 samples; soft floor 1.0 only at >= 20000 pages/s
 Env: FT_GUARD_MIN_FREE_GIB (0.2), FT_GUARD_MIN_RAM_GIB (0.7), FT_GUARD_MIN_COMMIT_GIB (2.0), FT_GUARD_SAMPLES (2),
      FT_GUARD_STALE ("--port 1925"), FT_GUARD_TOTAL_GIB (16), FT_GUARD_MATCH ("freetoken").
 """
@@ -48,6 +49,11 @@ PROFILES = {  # floors (GiB) and samples in a row; "debug" = the original behavi
     # soft=1.0/page_in=2000: below 1.0 GiB available RAM only counts as a breach while the box is also paging in (>2000 pages/s,
     # i.e. real thrash); ram=0.4 stays as the hard floor with no paging test. Undo: soft=0.0.
     "normal": dict(free=0.15, ram=0.4, commit=0.75, samples=4, soft=1.0, page_in=2000),
+    # 2026-12-18 (claude-code/claude-opus-5-5, user OK "Yes, after the sweep"): TEST RUNS ONLY, never a live launcher.
+    # All 4 recorded hard crashes had 2.4-18 GiB RAM free (docs/notes/2026-12-07-gpu-guard-phase-analysis.md), so low
+    # RAM means paging freezes, not crashes; this lets a test go closer to the freeze line. VRAM/commit floors unchanged.
+    # Undo: delete this line (or set FT_GUARD_PROFILE back to normal); backup gpu-guard.py.bak-20261218-stretch.
+    "stretch": dict(free=0.15, ram=0.25, commit=0.75, samples=6, soft=1.0, page_in=20000),
 }
 
 DIR = os.environ.get("FT_GUARD_DIR") or os.path.join(
@@ -139,6 +145,25 @@ def pid_alive(pid):
     return str(pid) in out
 
 
+def crash_after(since):
+    """Time of the Kernel-Power 41 that ended the session last sampled at `since`, or ''.
+    2026-12-22: any later 41 used to count, so dev was blamed for a crash one boot later (12-22) and for ones hours
+    after its watcher was gone (12-20, 12-21). Now the first boot after `since` must be the unclean one, and Windows
+    must not have logged anything more than 10 min after `since` before it. A PC left hung overnight still counts:
+    a hung PC logs nothing. No boot event found = any 41 counts, as before.
+    Undo: restore gpu-guard.py.bak-20261222-crashcheck."""
+    return ps(f"$s = [datetime]'{since}'; $ErrorActionPreference = 'SilentlyContinue'; "
+              "$b = @(Get-WinEvent -Oldest -MaxEvents 2 -FilterHashtable @{LogName='System';Id=12;"
+              "ProviderName='Microsoft-Windows-Kernel-General';StartTime=$s}); "
+              "$f = @{LogName='System';Id=41;ProviderName='Microsoft-Windows-Kernel-Power';StartTime=$s}; "
+              "if ($b.Count -gt 1) { $f.EndTime = $b[1].TimeCreated }; "
+              "$c = Get-WinEvent -Oldest -MaxEvents 1 -FilterHashtable $f; "
+              "$late = $s.AddMinutes(10); $end = if ($b) { $b[0].TimeCreated.AddSeconds(-1) }; "
+              "$alive = if ($end -gt $late) { Get-WinEvent -MaxEvents 1 -FilterHashtable "
+              "@{LogName='System';StartTime=$late;EndTime=$end} }; "
+              "if ($c -and -not $alive) { $c.TimeCreated.ToString('s') }")
+
+
 def resolve_unclean():
     """Close any session that has no end line. Blame it only if Windows logged an unclean shutdown."""
     cur = last = None
@@ -157,8 +182,7 @@ def resolve_unclean():
         jwrite(ev="end", name=cur["name"], how="watcher gone, same boot (not blamed)")
         return
     since = (last or cur)["t"]
-    hit = ps(f"Get-WinEvent -FilterHashtable @{{LogName='System';Id=41;StartTime='{since}'}} "
-             f"-MaxEvents 1 -ErrorAction SilentlyContinue | % {{ $_.TimeCreated.ToString('s') }}")
+    hit = crash_after(since)
     if hit:
         k = killers()
         old = k.get(cur["name"]) or {}
@@ -172,7 +196,7 @@ def resolve_unclean():
         print(f"[gpu-guard] '{cur['name']}' was running when the PC died ({hit}). Last VRAM used "
               f"{last and last['used_gib']} GiB at {since}. Marked as suspected killer.", flush=True)
     else:
-        jwrite(ev="end", name=cur["name"], how="clean restart (not blamed)")
+        jwrite(ev="end", name=cur["name"], how="clean restart, or stopped long before the crash (not blamed)")
 
 
 SHARED_GIB = 0.0  # latest Shared Usage of the GPU adapters (GiB), set by sample_stream
@@ -233,7 +257,68 @@ class Limits:
                f"available RAM {avail:.2f} GiB under {a.soft_ram_gib} while paging in {pin:.0f} pages/s" if soft else
                f"free commit {cfree:.2f} GiB under {a.min_commit_gib}" if cfree < a.min_commit_gib else None)
         self.low = self.low + 1 if why else 0
+        self.cur = why  # 2026-12-18: the breach being counted right now, for Shedder
         return why if self.low >= a.samples else None
+
+
+class Shedder:
+    """Cancel-first (2026-12-18, claude-code/claude-opus-5-5, user "build the cancel-request-first step in the guard").
+
+    A RAM breach that has lasted FT_GUARD_SHED_AT samples (default 5, one before stretch's kill at 6: on the 12-18 journal
+    replay, 3 or 4 would also have shed the 10:08 turn that stretch lets live; 5 sheds only 09:07 and 15:08) asks ft-router to cancel its
+    in-flight requests (POST /router/shed) instead of waiting to kill the engine. The router shuts the engine sockets (the
+    engine aborts them, as for a client that left) and refuses new chat requests for FT_GUARD_SHED_HOLD_S (45). On 12-18
+    15:07:28 such an abort cut page-ins from 10-18k/s to hundreds in ~4 s, but did not give RAM back (stayed ~1.7 GiB).
+    So: for the paging breach the count restarts after a shed (kill only if thrashing goes on for a full `samples` more);
+    for the hard RAM floor the count goes on and the kill comes on time. VRAM and commit breaches never shed.
+    One shed per FT_GUARD_SHED_COOL_S (60). FT_GUARD_SHED=0 turns it off. Router unreachable or nothing in flight = the
+    guard behaves as before. Undo: gpu-guard.py.bak-20261218-shed."""
+    def __init__(self, post=None):
+        self.on = os.environ.get("FT_GUARD_SHED", "1") != "0"
+        self.at = int(os.environ.get("FT_GUARD_SHED_AT", "5"))
+        self.hold = float(os.environ.get("FT_GUARD_SHED_HOLD_S", "45"))
+        self.cool = float(os.environ.get("FT_GUARD_SHED_COOL_S", "60"))
+        self.router = os.environ.get("FT_GUARD_ROUTER", "127.0.0.1:1919")
+        self.post = post or self._post
+        self.t, self.open = -1e9, False
+
+    def _post(self):
+        """Ask the router to shed. Returns requests cancelled, or -1 if the router did not answer (1 s timeout)."""
+        import urllib.request
+        # 2026-12-18 shed key: the router also wants X-FT-Shed-Key (file made by ft-router; see its SHED_KEY_FILE note).
+        # No key file = the router refuses = -1 = the guard kills as before. Never print the key.
+        keyf = os.environ.get("FT_SHED_KEY_FILE") or os.path.join(os.path.expanduser("~"), ".freetoken", "shed.key")
+        try:
+            with open(keyf, encoding="ascii") as f:
+                key = f.read().strip()
+            req = urllib.request.Request(f"http://{self.router}/router/shed", data=json.dumps({"hold": self.hold}).encode(),
+                                         headers={"Content-Type": "application/json", "X-FT-Shed-Key": key}, method="POST")
+            with urllib.request.urlopen(req, timeout=1) as r:
+                return int(json.loads(r.read() or b"{}").get("shed", 0))
+        except Exception:
+            return -1
+
+    def step(self, lim, name, now):
+        """Call after Limits.check() said no kill yet. Returns True if it shed this sample."""
+        if self.open and lim.low == 0 and now - self.t >= 20:
+            jwrite(ev="shed-recovered", name=name, secs=round(now - self.t))
+            self.open = False
+        cur = getattr(lim, "cur", None) or ""
+        # at most samples-1, so a profile with fewer samples (normal = 4) still sheds before it kills (computa's test review, 12-18)
+        at = max(1, min(self.at, lim.a.samples - 1))
+        if not self.on or lim.low < at or now - self.t < self.cool or not cur.startswith("available RAM"):
+            return False
+        n = self.post()
+        self.t = now  # also after a failed or empty shed, so the router is asked at most once per cool-down
+        jwrite(ev="shed", name=name, why=cur, requests=n, hold_s=self.hold,
+               **({"note": "router did not answer" if n < 0 else "nothing in flight"} if n <= 0 else {}))
+        print(f"[gpu-guard] SHED '{name}': {cur}; router cancelled {n} request(s)", flush=True)
+        if n <= 0:
+            return False
+        self.open = True
+        if "while paging in" in cur:
+            lim.low = 0
+        return True
 
 
 class LoadPhase:
@@ -458,6 +543,7 @@ def watch(name, a, grace=600, idle_exit=300):
            ram_floor_gib=a.min_ram_gib, commit_floor_gib=a.min_commit_gib, samples=a.samples)
     t0 = last_seen = last_check = time.time()
     lim = Limits(a)
+    shedder = Shedder()
     lastw = (0.0, 0.0, 0.0)  # (used_gib, time, ram_gib) of the last journal sample
     lp = LoadPhase(os.environ.get("FT_GUARD_DAEMON", "127.0.0.1:19000"),
                    float(os.environ.get("FT_GUARD_LOAD_GRACE_S", "300")),
@@ -511,7 +597,9 @@ def watch(name, a, grace=600, idle_exit=300):
         why = lim.check(used, avail, cfree, pin, phase)
         if why:
             kill_ft(match, name, why, phase=phase)
-            lim.low = 0
+            lim.low, shedder.open = 0, False
+        else:
+            shedder.step(lim, name, now)  # 2026-12-18 cancel-first, see Shedder
         if now - last_check >= 30:  # is any FreeToken python process (or the daemon) still alive?
             last_check = now
             owner = newer()
