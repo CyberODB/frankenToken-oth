@@ -28,6 +28,7 @@ import time
 import torch
 
 from freetoken.utils import init_logger
+from freetoken.utils.direct_read import read_exact
 
 logger = init_logger(__name__)
 
@@ -179,18 +180,7 @@ class _Ring:
         self._local = threading.local()
 
     def _read(self, path: str, offset: int, addr: int, nbytes: int) -> None:
-        files = self._local.__dict__.setdefault("files", {})
-        f = files.get(path)
-        if f is None:
-            f = files[path] = open(path, "rb", buffering=0)
-        f.seek(offset)
-        mv = memoryview((ctypes.c_char * nbytes).from_address(addr)).cast("B")
-        got = 0
-        while got < nbytes:
-            n = f.readinto(mv[got:])
-            if not n:
-                raise OSError(f"{path}: short read at {offset + got} ({got} of {nbytes} bytes)")
-            got += n
+        read_exact(self._local.__dict__.setdefault("files", {}), path, offset, addr, nbytes)
 
     def send(self, jobs) -> None:
         """``jobs``: (path, file offset, uint8 device tensor to fill). Returns with the last copies queued on the current stream."""

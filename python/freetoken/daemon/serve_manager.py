@@ -18,6 +18,7 @@ Threading contract:
 from __future__ import annotations
 
 import glob
+import logging
 import os
 import shutil
 import signal
@@ -38,6 +39,8 @@ from .accounting import (
     PrepareStopUnavailable,
     stable_receipt_id,
 )
+
+logger = logging.getLogger("freetoken.daemon")
 
 
 class Conflict(RuntimeError):
@@ -158,7 +161,8 @@ def engine_file_settings() -> dict:
         with open(path, "rb") as f:
             data = json.loads(f.read().decode("utf-8"))
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as e:  # noqa: BLE001 -- a broken settings file must not block a start
+        logger.warning("engine settings file ignored, the engine starts without it: %s: %r", path, e)
         return {}
 
 
@@ -167,6 +171,7 @@ def engine_file_args() -> list[str]:
     try:
         return ["--mamba-host-slots", str(int(slots))] if slots not in (None, "") else []
     except (TypeError, ValueError):
+        logger.warning("engine settings file: mamba_host_slots=%r is not a number, ignored", slots)
         return []
 
 

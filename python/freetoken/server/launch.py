@@ -104,8 +104,8 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
                 # the parent must not touch CUDA to learn this
                 meta["gpus"] = scheduler.gpus
                 ack_queue.put(("meta", meta))
-            except Exception:  # noqa: BLE001 -- metadata is a nicety; readiness is not
-                pass
+            except Exception as e:  # noqa: BLE001 -- metadata is a nicety; readiness is not
+                init_logger(__name__).warning(f"cache sizes not reported to the API server: {e!r}")
             ack_queue.put("Scheduler is ready")
             # The supervisor stops draining ack_queue once ready, so uninstall the sink:
             # runtime cache rebuilds re-run the graph capture (which emits progress) and

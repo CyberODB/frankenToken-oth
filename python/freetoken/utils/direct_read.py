@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import threading
+import time
+
+from .logger import init_logger
+
+logger = init_logger(__name__)
 
 _HAS_DIRECT = hasattr(os, "O_DIRECT") and hasattr(os, "preadv")
 
@@ -20,6 +26,34 @@ def drop_file_cache(path: str, offset: int = 0, nbytes: int = 0) -> None:
             os.close(fd)
     except OSError:
         pass
+
+
+def read_exact(files: dict, path: str, offset: int, addr: int, nbytes: int, waits: tuple[float, ...] = (0.1, 1.0)) -> None:
+    """Fill ``nbytes`` of memory at ``addr`` from ``path[offset:]``. ``files`` is the calling thread's own path -> handle cache.
+
+    A failed read is retried on a fresh handle, once per entry in ``waits`` (seconds): expert reads happen inside the scheduler loop, where one passing disk error would end the engine for every chat.
+    """
+    dst = memoryview((ctypes.c_char * nbytes).from_address(addr)).cast("B")
+    for wait in (*waits, None):
+        try:
+            f = files.get(path)
+            if f is None:
+                f = files[path] = open(path, "rb", buffering=0)
+            f.seek(offset)
+            got = 0
+            while got < nbytes:
+                n = f.readinto(dst[got:])
+                if not n:
+                    raise OSError(f"{path}: short read at {offset + got} ({got} of {nbytes} bytes)")
+                got += n
+            return
+        except OSError as e:
+            if (f := files.pop(path, None)) is not None:
+                f.close()
+            if wait is None:
+                raise
+            logger.warning(f"file read failed, retrying in {wait:g} s: {path} at {offset}: {e}")
+            time.sleep(wait)
 
 
 class DirectReader:
@@ -59,4 +93,4 @@ class DirectReader:
         self._files.clear()
 
 
-__all__ = ["DirectReader", "drop_file_cache"]
+__all__ = ["DirectReader", "drop_file_cache", "read_exact"]

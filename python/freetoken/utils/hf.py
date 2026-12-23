@@ -157,7 +157,8 @@ def load_generation_sampling(model_path: str) -> dict[str, Any]:
 
     try:
         gc = GenerationConfig.from_pretrained(model_path)
-    except Exception:
+    except Exception as e:  # noqa: BLE001 -- most often there is no such file
+        logger.info(f"no usable generation_config.json, using the engine's own sampling defaults ({type(e).__name__})")
         return {}
     if getattr(gc, "do_sample", None) is False:
         return {"temperature": 0.0}

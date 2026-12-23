@@ -3,7 +3,7 @@ rem ROCm shim for FreeToken Desktop: sets MSVC + ROCm env, then runs the ROCm-fo
 rem For "serve" it adds --cuda-graph-max-bs 0 (gfx1201 graph-replay crash workaround) before the caller's args.
 setlocal
 set "REPO=E:\freetoken-rocm"
-set "SRC=E:\freetoken-024"
+for %%I in ("%~dp0..") do set "SRC=%%~fI"
 set "PYTHONPATH=E:\freetoken-triton39;%SRC%\python"
 set "FREETOKEN_ROCM_ARCH=gfx1201"
 set "CPATH=%REPO%\.venv\Lib\site-packages\_rocm_sdk_devel\include"
