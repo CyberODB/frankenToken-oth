@@ -23,6 +23,9 @@ set "TVM_FFI_CACHE_DIR=%SRC%\.tvm-ffi-cache"
 set "PATH=%ROCM%\bin;%REPO%\.venv\Lib\site-packages\_rocm_sdk_libraries\bin;%REPO%\.venv\Scripts;%PATH%"
 set "CC=%ROCM%\lib\llvm\bin\clang-cl.exe"
 cd /d "%SRC%"
+rem Temp files go to T:, and only failed tests keep theirs: one test writes a 9 GB checkpoint per variant, more than C: can hold.
+if not defined PYTEST_DEBUG_TEMPROOT set "PYTEST_DEBUG_TEMPROOT=T:\pytest-tmp"
+if not exist "%PYTEST_DEBUG_TEMPROOT%" mkdir "%PYTEST_DEBUG_TEMPROOT%"
 if "%FT_TEST_GPU%"=="1" (echo [ft-pytest] %SRC%, GPU ON) else (echo [ft-pytest] %SRC%, GPU hidden)
-"%REPO%\.venv\Scripts\python.exe" -m pytest %*
+"%REPO%\.venv\Scripts\python.exe" -m pytest -o tmp_path_retention_policy=failed %*
 exit /b %ERRORLEVEL%
