@@ -1,5 +1,5 @@
 @echo off
-rem ROCm/Windows rebuild: C++ extensions (setup.py build_ext --inplace), then the ggml JIT kernels.
+rem ROCm/Windows rebuild: C++ extensions (setup.py build_ext --inplace), then the JIT kernels.
 setlocal
 set "REPO=E:\freetoken-rocm"
 for %%I in ("%~dp0..") do set "SRC=%%~fI"
@@ -30,6 +30,6 @@ echo [1/2] C++ extensions (setup.py build_ext --inplace)
 :jit
 rem the tvm-ffi JIT links with lld-link when CXX is clang-cl and fails (subsystem must be defined)
 set "CXX="
-echo [2/2] ggml kernels (JIT, cached in %TVM_FFI_CACHE_DIR%)
-"%REPO%\.venv\Scripts\python.exe" -c "import time,torch;t=time.time();from freetoken.kernel.ggml import _module;_module();import freetoken.kernel._cpu_moe as m;print('ggml ok',round(time.time()-t),'s; cpu_moe',m.__file__)" || exit /b 1
+echo [2/2] kernels (JIT, cached in %TVM_FFI_CACHE_DIR%)
+"%REPO%\.venv\Scripts\python.exe" scripts\prebuild-kernels.py || exit /b 1
 echo done
