@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from freetoken.core import Batch, Req, SamplingParams
@@ -62,6 +63,7 @@ def _setup():
         toolcall_anchor_id=None,
         spec=None,
         config=SimpleNamespace(page_size=1),
+        engine=SimpleNamespace(cpu_moe_executor=None),
         status_reporter=SimpleNamespace(report_batch=lambda *_, **__: None),
         send_result=sent.extend,
         _kv_usage_pages=cm.page_usage,
@@ -101,6 +103,18 @@ def _as_last_data(batch):
         (None, torch.tensor([42], dtype=torch.int32),
          SimpleNamespace(synchronize=lambda: None)),
     )
+
+
+def test_fired_watchdog_stops_the_step_before_its_tokens_go_out():
+    def unhealthy():
+        raise RuntimeError("watchdog fired")
+
+    pool, cm, tm, dm, _pm, sent, stub = _setup()
+    stub.engine.cpu_moe_executor = SimpleNamespace(raise_if_unhealthy=unhealthy)
+    req = _launch_req(pool, cm, tm, torch.arange(1, 13, dtype=torch.int32))
+    with pytest.raises(RuntimeError, match="watchdog fired"):
+        Scheduler._process_last_data(stub, _as_last_data(Batch(reqs=[req], phase="decode")))
+    assert not sent
 
 
 def test_abort_inflight_final_chunk_marks_then_drains():

@@ -86,6 +86,12 @@ class LockedFetch {
   }
   uintptr_t done_word() const { return sync_->done_word(); }
 
+  // Watchdog view, as on the MoE doorbell. busy_ covers a copy that stalls after its doorbell was picked up, which GpuSync no
+  // longer reports as pending.
+  bool pending() const { return busy_.load(std::memory_order_acquire) || sync_->pending(); }
+  int64_t served() const { return served_.load(std::memory_order_relaxed); }
+  void poison() { sync_->cpu_done(); }
+
  private:
   void run_jobs() {
     for (;;) {
@@ -161,9 +167,12 @@ class LockedFetch {
         }
         continue;
       }
+      busy_.store(true, std::memory_order_release);
       copy_layer(static_cast<int>(task - 1));
       // release: the staging stores are visible before the GPU sees done
       sync_->cpu_done();
+      served_.fetch_add(1, std::memory_order_relaxed);
+      busy_.store(false, std::memory_order_release);
       last_active = fetch_clock::now();
       sleep_us = 20;
     }
@@ -186,6 +195,8 @@ class LockedFetch {
   std::atomic<int64_t> finished_{0};
   std::atomic<uint64_t> gen_{0};
   std::atomic<bool> stop_{false};
+  std::atomic<bool> busy_{false};
+  std::atomic<int64_t> served_{0};
   std::vector<std::thread> workers_;
   std::thread coord_;
 };
@@ -199,7 +210,10 @@ void bind_locked_fetch(pybind11::module_& m) {
                     bool>(),
            py::arg("src"), py::arg("row_bytes"), py::arg("staging"), py::arg("max_rows"), py::arg("cpus"), py::arg("memops"))
       .def("publish", &LockedFetch::publish, py::arg("stream"), py::arg("layer"), py::arg("num_indices"), py::arg("src_indices"))
-      .def("done_word", &LockedFetch::done_word);
+      .def("done_word", &LockedFetch::done_word)
+      .def("flag_pending", &LockedFetch::pending)
+      .def("flag_served", &LockedFetch::served)
+      .def("poison_flag", &LockedFetch::poison);
 }
 
 }  // namespace freetoken::cpu_moe

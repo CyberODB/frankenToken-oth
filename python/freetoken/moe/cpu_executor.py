@@ -456,6 +456,7 @@ class CpuMoeExecutor:
         # stream and raise_if_unhealthy() turns the step into a loud error instead of silent
         # stale output (flag_sync itself was decided above, before thread sizing).
         self._unhealthy = False
+        self._locked_fetch_ref = None  # watch_locked_fetch: the second doorbell the watchdog checks
         self._kernel_io = False
         if self._flag_sync:
             self._ext.start_flag_coordinator(self._coord_core, not self._kernel_wait)
@@ -853,42 +854,62 @@ class CpuMoeExecutor:
         out.copy_(self._io["y"][:bs], non_blocking=True)
         return out if add_to is None else add_to + out
 
-    def _watchdog_tick(self, suspect: dict) -> None:
-        """One watchdog sampling round (called every 2 s by ``_watchdog_main``).
+    def watch_locked_fetch(self, fetch) -> None:
+        """Put the locked-layer fetch's doorbell (``fetch._ext``) under this executor's watchdog.
+        Held by weakref; without flag-sync no watchdog runs and this has no effect."""
+        self._locked_fetch_ref = weakref.ref(fetch)
 
-        The doorbell is only declared dead when THREE things hold across >=10 s: it is
+    def _watchdog_tick(self, suspect: dict) -> None:
+        """One watchdog sampling round over every doorbell; ``suspect`` keeps one state per doorbell."""
+        bells = [("cpu-moe", self._ext)]
+        fetch = self._locked_fetch_ref() if self._locked_fetch_ref is not None else None
+        if fetch is not None:
+            bells.append(("locked-fetch", fetch._ext))
+        if self._unhealthy:
+            # The step is lost already: release its remaining layers at once, not after 10 s each.
+            for _, bell in bells:
+                if bell.flag_pending():
+                    bell.poison_flag()
+            return
+        for name, bell in bells:
+            self._check_doorbell(name, bell, suspect.setdefault(name, {}))
+
+    def _check_doorbell(self, name: str, bell, suspect: dict) -> None:
+        """The doorbell is only declared dead when THREE things hold across >=10 s: it is
         still pending (ready set, done==0), it was already pending when first suspected, and
         the coordinator has served NOTHING since (flag_served unchanged). The served-count
         criterion kills the false-positive window: two point samples can land on
         (independent, us-scale) pending windows under heavy external load, but a
         coordinator that made progress in between is alive by definition. ``suspect``
         holds (first_seen, served_at_first_sight) and persists across ticks."""
-        if not self._ext.flag_pending():
+        if not bell.flag_pending():
             suspect.clear()
             return
         now = time.monotonic()
-        served = self._ext.flag_served()
+        served = bell.flag_served()
         if not suspect or suspect["served"] != served:
             suspect.update(first_seen=now, served=served)  # new suspect, or alive-but-loaded: rearm
             return
         if now - suspect["first_seen"] < 10.0:
             return
         logger.error(
-            "cpu-moe flag watchdog: doorbell unanswered for >10s with no coordinator "
-            "progress (wedged/dead); poisoning done and failing the next step"
+            f"{name} flag watchdog: doorbell unanswered for >10s with no coordinator "
+            "progress (wedged/dead); poisoning done and failing the step"
         )
         self._unhealthy = True
-        self._ext.poison_flag()  # after the mark: unblock the stream into a checked failure
+        bell.poison_flag()  # after the mark: unblock the stream into a checked failure
         suspect.clear()
 
     def raise_if_unhealthy(self) -> None:
         """Raise if the flag watchdog fired (a doorbell stayed unanswered because the
-        coordinator never responded). Called by the engine once per forward -- a single
-        flag read -- so a dead coordinator surfaces as a loud error on the next step
-        instead of silently shipping stale expert outputs."""
+        coordinator never responded). Called by the engine once per forward and by the
+        scheduler once a step's tokens reach the host -- a single flag read -- so a dead
+        coordinator surfaces as a loud error before that step's tokens are sent. Stays set
+        until restart: a poisoned fetch leaves stale experts in the GPU slots."""
         if self._unhealthy:
             raise RuntimeError(
-                "CPU MoE flag-handshake watchdog fired: a decode step's doorbell was "
+                "CPU MoE flag-handshake watchdog fired: a decode step's doorbell (CPU "
+                "experts or locked-layer fetch, see the error logged above) was "
                 "never answered by the coordinator thread (its outputs cannot be "
                 "trusted). This indicates a wedged/killed coordinator; restart the "
                 "engine, or set FREETOKEN_CPU_MOE_FLAG_SYNC=0 to use the "
@@ -900,12 +921,15 @@ def _watchdog_main(executor_ref) -> None:
     """Watchdog daemon body: weakref-deref per tick so the thread never keeps a dead
     executor alive (see the start site in ``CpuMoeExecutor.__init__``)."""
     suspect: dict = {}
+    interval = 2.0
     while True:
-        time.sleep(2.0)
+        time.sleep(interval)
         executor = executor_ref()
         if executor is None or executor._watchdog_stop:
             return
         try:
             executor._watchdog_tick(suspect)
+            if executor._unhealthy:
+                interval = 0.05
         finally:
             del executor  # drop the strong ref before the next sleep

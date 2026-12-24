@@ -421,6 +421,9 @@ class Scheduler(SchedulerIOMixin):
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
         copy_done.synchronize()
+        # forward_logits checked before the GPU ran the step; a watchdog that fired during it shows only now
+        if self.engine.cpu_moe_executor is not None:
+            self.engine.cpu_moe_executor.raise_if_unhealthy()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
         reply: List[DetokenizeMsg] = []

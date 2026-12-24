@@ -210,6 +210,8 @@ class LockedLayerFetch:
         memops = bool(getattr(executor, "_flag_sync", False)) and not getattr(executor, "_kernel_wait", False)
         self._ext = _cpu_moe.LockedFetch(src, row_bytes, [t.data_ptr() for t in self.staging], max_fetch, cpus, memops)
         self._wait_flag = 0 if memops else self._ext.done_word()
+        if hasattr(executor, "watch_locked_fetch"):
+            executor.watch_locked_fetch(self)
         logger.info_rank0(
             f"locked layers {layers}: GPU slots + fetch up to {max_fetch} misses per step through "
             f"{sum(t.numel() for t in self.staging) / 2**20:.1f} MiB of pinned staging, {max(1, len(cpus))} copy thread(s) on cpus {cpus or 'any'}"
