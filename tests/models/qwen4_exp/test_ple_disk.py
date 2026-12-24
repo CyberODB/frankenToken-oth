@@ -329,6 +329,49 @@ def test_read_ahead_switch(tmp_path, monkeypatch):
     ahead.close()
 
 
+def test_table_copy_is_used_only_when_it_matches(tmp_path, monkeypatch):
+    from freetoken.models.qwen4_exp import ple_disk
+
+    model, fast = tmp_path / "model", tmp_path / "fast"
+    model.mkdir()
+    fast.mkdir()
+    data = os.urandom(1 << 20)
+    (model / "t.gguf").write_bytes(data)
+    path, copy = str(model / "t.gguf"), fast / "t.gguf"
+    monkeypatch.delenv(ple_disk._TABLE_DIR_ENV, raising=False)
+    assert ple_disk._table_file(path) == path
+    monkeypatch.setenv(ple_disk._TABLE_DIR_ENV, str(fast))
+    assert ple_disk._table_file(path) == path  # no copy there
+    copy.write_bytes(data)
+    assert ple_disk._table_file(path) == str(copy)
+    copy.write_bytes(data[:-1])
+    assert ple_disk._table_file(path) == path
+    copy.write_bytes(data[:-5000] + bytes(5000))  # a copy that stopped early: full size, empty end
+    assert ple_disk._table_file(path) == path
+    copy.write_bytes(os.urandom(1 << 20))  # another model's table of the same size
+    assert ple_disk._table_file(path) == path
+
+
+@pytest.mark.parametrize("before", (None, "5"))
+def test_fill_threads_reach_only_the_store_built_inside(tmp_path, monkeypatch, before):
+    from freetoken.models.qwen4_exp import ple_disk
+
+    monkeypatch.setenv("FREETOKEN_PLE_READER_THREADS", "3")
+    monkeypatch.delenv(ple_disk._STORE_THREADS_ENV, raising=False)
+    if before:
+        monkeypatch.setenv(ple_disk._STORE_THREADS_ENV, before)
+    make = lambda: _make_store(tmp_path, use_io_uring=False)[0].io_backend().split(",")[0]  # noqa: E731
+    outside = f"pread-pool x{before or 3}"
+    monkeypatch.delenv(ple_disk._FILL_THREADS_ENV, raising=False)
+    with ple_disk._fill_threads():
+        assert make() == outside
+    monkeypatch.setenv(ple_disk._FILL_THREADS_ENV, "7")
+    with ple_disk._fill_threads():
+        assert make() == "pread-pool x7"
+    assert make() == outside
+    assert os.environ.get(ple_disk._STORE_THREADS_ENV) == before
+
+
 def test_store_stages_bitwise_rows(tmp_path):
     store, table, args = _make_store(tmp_path)
     emb = _embedding()

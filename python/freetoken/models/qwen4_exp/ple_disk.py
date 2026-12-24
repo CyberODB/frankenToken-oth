@@ -34,6 +34,9 @@ _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
 _CACHE_ENV = "FREETOKEN_PLE_CACHE_MB"  # RAM for rows already read, so re-read text skips the disk; 0 (default) = off
 _AHEAD_ENV = "FREETOKEN_PLE_READ_AHEAD"  # 1 = read a long prompt's next chunk while the GPU runs this one; 0 (default) = off
+_TABLE_DIR_ENV = "FREETOKEN_PLE_TABLE_DIR"  # folder on a faster drive with a copy of the GGUF split that holds the table, same file name
+_FILL_THREADS_ENV = "FREETOKEN_PLE_FILL_THREADS"  # reader threads for the fills a forward waits on; unset = as many as the read-ahead uses
+_STORE_THREADS_ENV = "FREETOKEN_ROW_STORE_READER_THREADS"  # read by the C++ store when it is built; wins over FREETOKEN_PLE_READER_THREADS
 
 logger = init_logger(__name__)
 
@@ -111,6 +114,54 @@ def source_from_safetensors(folder: str) -> PleRowSource:
                         row_values=cols, row_dtype=dtype)
 
 
+def _same_file(a: str, b: str, blocks: int = 64, block: int = 4096) -> bool:
+    """Same size and same bytes in ``blocks`` places from the first to the last: tells another model's table or a half-done copy apart."""
+    size = os.path.getsize(a)
+    if os.path.getsize(b) != size:
+        return False
+    with open(a, "rb", buffering=0) as fa, open(b, "rb", buffering=0) as fb:
+        for i in range(blocks):
+            at = max(size - block, 0) * i // (blocks - 1)
+            fa.seek(at)
+            fb.seek(at)
+            if fa.read(block) != fb.read(block):
+                return False
+    return True
+
+
+def _table_file(path: str) -> str:
+    """The copy of ``path`` in FREETOKEN_PLE_TABLE_DIR if there is a good one, else ``path`` itself."""
+    folder = os.getenv(_TABLE_DIR_ENV, "").strip()
+    if not folder:
+        return path
+    copy = os.path.join(folder, os.path.basename(path))
+    try:
+        if _same_file(path, copy):
+            logger.info_rank0(f"PLE table: reading rows from the copy {copy}")
+            return copy
+        why = "its size or bytes differ from the model's file"
+    except OSError as e:
+        why = str(e)
+    logger.warning(f"PLE table: not using {copy} ({why}); reading rows from {path}")
+    return path
+
+
+@contextmanager
+def _fill_threads():
+    """A store built in here gets FREETOKEN_PLE_FILL_THREADS reader threads (the store reads its count from the environment)."""
+    want, before = os.getenv(_FILL_THREADS_ENV, "").strip(), os.environ.get(_STORE_THREADS_ENV)
+    if want:
+        os.environ[_STORE_THREADS_ENV] = want
+    try:
+        yield
+    finally:
+        if want:
+            if before is None:
+                del os.environ[_STORE_THREADS_ENV]
+            else:
+                os.environ[_STORE_THREADS_ENV] = before
+
+
 def source_from_gguf(model_path: str) -> PleRowSource:
     """The GGUF ``per_layer_token_embd`` table in place: one extent of packed ggml rows."""
     from freetoken.layers.quantization.ggml_types import row_bytes
@@ -120,7 +171,7 @@ def source_from_gguf(model_path: str) -> PleRowSource:
     info = ple_table_info(model_path)
     values, rows = info.ne
     nbytes = row_bytes(info.ggml_type, values)
-    return PleRowSource([info.path], [0], [info.offset], rows, nbytes, nbytes, 1.0, info.ggml_type, values)
+    return PleRowSource([_table_file(info.path)], [0], [info.offset], rows, nbytes, nbytes, 1.0, info.ggml_type, values)
 
 
 def resolve_row_source(model_path: str) -> PleRowSource:
@@ -238,7 +289,8 @@ class DiskRowTable:
             eos_token_id=self.eos_token_id,
             use_io_uring=os.getenv(_IO_URING_ENV, "1") != "0",
         )
-        self._store = PleStore(**store_args)
+        with _fill_threads():
+            self._store = PleStore(**store_args)
         cache_mb = int(os.getenv(_CACHE_ENV, "").strip() or 0)
         cache_rows = self._store.set_cache_bytes(cache_mb << 20) if cache_mb > 0 else 0
         self._device = torch.device("cuda", torch.cuda.current_device())

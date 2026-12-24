@@ -817,6 +817,25 @@ def test_spawned_serve_sees_only_the_requested_key(tmp_path, monkeypatch):
         assert log.read_text().strip() == str(api_key)
 
 
+def test_the_ple_table_copy_goes_to_the_named_card_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREETOKEN_PLE_TABLE_DIR", "H:/ft-ple")
+    monkeypatch.setenv("FREETOKEN_PLE_FILL_THREADS", "8")
+    code = "import os; print(os.environ.get('FREETOKEN_PLE_TABLE_DIR'), os.environ.get('FREETOKEN_PLE_FILL_THREADS'))"
+
+    def seen(*args):
+        log = tmp_path / "serve.log"
+        child = spawn_serve([sys.executable, "-c", code, *args], str(log))
+        child.wait()
+        child.close()
+        return log.read_text().strip()
+
+    assert seen("--served-model-name", "other") == "H:/ft-ple 8"  # no card named: every card gets it
+    monkeypatch.setenv("FREETOKEN_PLE_TABLE_CARD", "swift")
+    assert seen("--served-model-name", "swift", "--host", "x") == "H:/ft-ple 8"
+    for args in (("--served-model-name", "swift-40u"), ("--served-model-name",), ()):
+        assert seen(*args) == "None None"
+
+
 def test_a_new_serve_keeps_the_previous_logs(tmp_path):
     log = tmp_path / "serve-1917.log"
     other = tmp_path / "serve-1917.notes.log"

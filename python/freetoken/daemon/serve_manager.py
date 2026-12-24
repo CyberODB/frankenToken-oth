@@ -175,8 +175,22 @@ def engine_file_args() -> list[str]:
         return []
 
 
-def serve_env(api_key: str | None) -> dict[str, str]:
+# ROCm fork 2026-12-24: FREETOKEN_PLE_TABLE_CARD=<served model name> passes FREETOKEN_PLE_TABLE_DIR and FREETOKEN_PLE_FILL_THREADS
+# to that card's engine only; every other card starts without them. Unset = all cards get them.
+_CARD_ONLY_ENV = ("FREETOKEN_PLE_TABLE_DIR", "FREETOKEN_PLE_FILL_THREADS")
+
+
+def _served_name(argv: list[str]) -> str | None:
+    at = [i for i, a in enumerate(argv[:-1]) if a == "--served-model-name"]
+    return argv[at[-1] + 1] if at else None
+
+
+def serve_env(api_key: str | None, argv: list[str] = ()) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
+    card = env.get("FREETOKEN_PLE_TABLE_CARD", "").strip()
+    if card and _served_name(argv) != card:
+        for k in _CARD_ONLY_ENV:
+            env.pop(k, None)
     for k, v in engine_file_settings().items():
         if isinstance(k, str) and k.startswith(_ENGINE_ENV_PREFIXES) and v is not None and str(v) != "":
             env[k] = str(v)
@@ -219,7 +233,7 @@ def spawn_serve(argv: list[str], log_path: str, api_key: str | None = None) -> P
     try:
         proc = subprocess.Popen(
             argv,
-            env=serve_env(api_key),
+            env=serve_env(api_key, argv),
             stdout=logf,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
