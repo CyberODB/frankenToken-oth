@@ -22,9 +22,12 @@ def causal_conv1d_varlen(
     cu_seqlens: torch.Tensor,   # [batch+1] int32 prefix sums of per-request lengths
     cache_indices: torch.Tensor,    # [batch] int32 slot id per request
     has_initial_state: torch.Tensor,  # [batch] bool (carry conv state across chunks)
+    tokens_first: bool = False,
 ) -> torch.Tensor:
-    """Varlen (prefill) depthwise causal conv with silu; writes silu(conv) into ``x``
-    in place and refreshes ``conv_states[cache_indices]`` with each request's tail."""
+    """Varlen (prefill) depthwise causal conv with silu; returns silu(conv) and refreshes
+    ``conv_states[cache_indices]`` with each request's tail. Channels-first ``x`` may be
+    overwritten (sgl_kernel works in place). ``tokens_first``: ``x`` and the result are
+    [total_tokens, conv_dim] and ``x`` is left alone; the triton kernel then needs no transpose."""
     from freetoken.kernel.backend import is_sgl_kernel_installed
 
     if not is_sgl_kernel_installed():
@@ -33,19 +36,22 @@ def causal_conv1d_varlen(
         )
 
         return triton_causal_conv1d_varlen(
-            x, weight, conv_states, cu_seqlens, cache_indices, has_initial_state
+            x, weight, conv_states, cu_seqlens, cache_indices, has_initial_state,
+            tokens_first=tokens_first,
         )
 
     from sgl_kernel import causal_conv1d_fwd
 
-    if x.stride(-1) != 1:
+    if tokens_first:
+        x = x.transpose(0, 1).clone(memory_format=torch.contiguous_format)
+    elif x.stride(-1) != 1:
         x = x.contiguous()
     causal_conv1d_fwd(
         x, weight, None, conv_states,
         cu_seqlens.to(torch.int32), cache_indices.to(torch.int32),
         has_initial_state, True, _PAD_SLOT_ID,
     )
-    return x
+    return x.transpose(0, 1) if tokens_first else x
 
 
 def causal_conv1d_verify(

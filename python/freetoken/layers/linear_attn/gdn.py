@@ -123,14 +123,13 @@ class GatedDeltaNet(BaseOP):
         return self.conv1d.weight.squeeze(1)  # [conv_dim, kernel] for the fused kernel
 
     def _conv_prefill(self, conv_in, pool, cu_seqlens, cache_indices, has_initial_state) -> torch.Tensor:
-        """Varlen causal conv (fused sgl_kernel) with silu; reads/updates each request's
-        conv state in place by ``cache_indices`` slot. ``conv_in`` [total, conv_dim].
+        """Varlen causal conv with silu; reads/updates each request's conv state in place by
+        ``cache_indices`` slot. ``conv_in`` and the result are [total, conv_dim]; ``conv_in`` must
+        stay as it is, the track snapshot reads it afterwards.
         ``cu_seqlens`` / ``cache_indices`` / ``has_initial_state`` come from FLAMetadata."""
         li = pool.local_index(self.layer_id)
-        x = conv_in.transpose(0, 1).contiguous()  # [conv_dim, total]
-        out = causal_conv1d_varlen(x, self._conv_weight(), pool.conv_states[li],
-                                   cu_seqlens, cache_indices, has_initial_state)
-        return out.transpose(0, 1)  # [total, conv_dim]
+        return causal_conv1d_varlen(conv_in, self._conv_weight(), pool.conv_states[li],
+                                    cu_seqlens, cache_indices, has_initial_state, tokens_first=True)
 
     def _conv_decode(self, conv_in: torch.Tensor, table_idx: torch.Tensor, pool) -> torch.Tensor:
         """Single-token causal conv update (fused sgl_kernel) by ``table_idx`` slot;

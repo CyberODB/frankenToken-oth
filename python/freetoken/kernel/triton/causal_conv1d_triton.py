@@ -108,6 +108,9 @@ def _causal_conv1d_fwd_tiled_kernel(
     sequence_start_index = tl.load(query_start_loc_ptr + idx_seq)
     sequence_end_index = tl.load(query_start_loc_ptr + idx_seq + 1)
     seqlen = sequence_end_index - sequence_start_index
+    # int64 token offsets: with (total, dim) input the token stride is the row width, so
+    # they pass 2^31 at ~175k tokens for a 12288-wide row.
+    sequence_start_index = sequence_start_index.to(tl.int64)
 
     token_offset = BLOCK_M * chunk_offset
     if token_offset >= seqlen:
@@ -436,11 +439,18 @@ def _causal_conv1d_update_kernel(
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
+# Same kernel for (total, dim) input: the x/o dim-strides are then always 1, and leaving
+# them out of do_not_specialize makes Triton compile that 1 in, so feature loads coalesce.
+_causal_conv1d_fwd_tokens_first_kernel = triton.jit(do_not_specialize=["seqlen"])(
+    _causal_conv1d_fwd_tiled_kernel.fn
+)
+
+
 # ---------------------------------------------------------------------------
 # Tuned entrypoints (mirror the vendored op's varlen / decode split)
 # ---------------------------------------------------------------------------
 def causal_conv1d_varlen(
-    x: torch.Tensor,            # [conv_dim, total_tokens]
+    x: torch.Tensor,            # [conv_dim, total_tokens], or [total_tokens, conv_dim] if tokens_first
     weight: torch.Tensor,       # [conv_dim, kernel]
     conv_states: torch.Tensor,  # [num_slots, conv_dim, kernel-1] (in place)
     cu_seqlens: torch.Tensor,   # [batch+1] int32
@@ -450,7 +460,9 @@ def causal_conv1d_varlen(
     pad_slot_id: int = PAD_SLOT_ID,
     max_seq_len: Optional[int] = None,
     batch: Optional[int] = None,
+    tokens_first: bool = False,
 ) -> torch.Tensor:
+    """Returns silu(conv) in ``x``'s layout; ``x`` itself is not modified."""
     if x.stride(-1) != 1:
         x = x.contiguous()
     cu_seqlens = cu_seqlens.to(torch.int32)
@@ -458,8 +470,24 @@ def causal_conv1d_varlen(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
-    out = torch.empty_like(x)
-    dim, cu_seqlen = x.shape
+    if tokens_first:
+        # x may be a slice of a wider projection: its token stride is not conv_dim.
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        cu_seqlen, dim = x.shape
+        stride_x_token, stride_x_dim = x.stride()
+        stride_o_token, stride_o_dim = out.stride()
+        kernel = _causal_conv1d_fwd_tokens_first_kernel
+        # Best of a tile sweep on an RX 9070 at dim 8192 (2026-12-23).
+        block_m, block_n, num_warps = 8, 256, 4
+    else:
+        out = torch.empty_like(x)
+        dim, cu_seqlen = x.shape
+        stride_x_dim, stride_x_token = x.stride()
+        stride_o_dim, stride_o_token = out.stride()
+        kernel = _causal_conv1d_fwd_tiled_kernel
+        # Fixed via H100 sweep (108-config grid; BM16/BN64/w2/s3 won or tied within
+        # 5% at every T 128..8192 for dim=8192; upstream vLLM likewise hardcodes).
+        block_m, block_n, num_warps = 16, 64, 2
     _, width = weight.shape
     # The tap chains below are unrolled for widths 2..4 only (wider taps would
     # silently reuse w_col3); GDN/mamba checkpoints all ship width 4.
@@ -475,18 +503,14 @@ def causal_conv1d_varlen(
     if max_seq_len is None:
         seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
         max_seq_len = int(seq_lens.max().item())
-    # grid axis 1 is ceil(max_seq_len / BLOCK_M=16); CUDA caps gridDim.y at 65535.
-    assert max_seq_len <= 16 * 65535, "chunk prefill: single-call max_seq_len cap is ~1M tokens"
+    # grid axis 1 is ceil(max_seq_len / BLOCK_M); CUDA caps gridDim.y at 65535.
+    assert max_seq_len <= block_m * 65535, f"chunk prefill: single-call max_seq_len cap is {block_m * 65535} tokens"
 
-    stride_x_dim = x.stride(0)
-    stride_x_token = x.stride(1)
     stride_w_dim = weight.stride(0)
     stride_w_width = weight.stride(1)
     stride_istate_seq = conv_states.stride(0)
     stride_istate_dim = conv_states.stride(1)
     stride_istate_token = conv_states.stride(2)
-    stride_o_dim = out.stride(0)
-    stride_o_token = out.stride(1)
 
     def grid(META):
         return (
@@ -495,7 +519,7 @@ def causal_conv1d_varlen(
             triton.cdiv(dim, META["BLOCK_N"]),
         )
 
-    _causal_conv1d_fwd_tiled_kernel[grid](
+    kernel[grid](
         x,
         weight,
         None,
@@ -527,11 +551,9 @@ def causal_conv1d_varlen(
         IS_CONTINUOUS_BATCHING=cache_indices is not None,
         USE_PAD_SLOT=pad_slot_id is not None,
         NP2_STATELEN=np2_statelen,
-        # Fixed via H100 sweep (108-config grid; BM16/BN64/w2/s3 won or tied within
-        # 5% at every T 128..8192 for dim=8192; upstream vLLM likewise hardcodes).
-        BLOCK_M=16,
-        BLOCK_N=64,
-        num_warps=2,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=num_warps,
         num_stages=3,
     )
     return out
