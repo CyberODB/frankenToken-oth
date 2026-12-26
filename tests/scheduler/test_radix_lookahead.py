@@ -79,8 +79,8 @@ def test_the_prompt_end_key_uses_the_sampled_token():
     assert cm.match_req(_pend(prompt + [sampled + 1, 5])).cuda_handle.cached_len == len(prompt) - 1
 
 
-def test_multimodal_pseudo_ids_keep_distinct_keys():
-    top = MM_PAD_SHIFT_VALUE + (1 << 30) - 1
+@pytest.mark.parametrize("top", [MM_PAD_SHIFT_VALUE + (1 << 30) - 1, (1 << 31) - 1])  # the largest image and video pad ids
+def test_multimodal_pseudo_ids_keep_distinct_keys(top):
     image_a, image_b = [top] * 4, [top - 1] * 4
     cm = CacheManager(64, 1, torch.zeros(4, 64, dtype=torch.int32), "radix", radix_lookahead=True)
     _publish(cm, 0, [1, 2] + image_a + [3, 4], finished=False)

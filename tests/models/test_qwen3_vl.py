@@ -97,6 +97,17 @@ def test_registered_encoders_come_with_a_processor_and_the_model_hooks():
             assert issubclass(_load_attr(spec.module, spec.model_cls), SupportsMultimodal), arch
 
 
+def test_only_qwen4_registers_video():
+    from freetoken.models.register import _MODEL_REGISTRY
+
+    video = {arch for arch, spec in _MODEL_REGISTRY.items() for e in spec.encoders if "video" in e.modalities}
+    assert video == {"Qwen4MoeForConditionalGeneration", "Qwen4MoeGGUFForCausalLM"}
+    for arch in video:
+        spec = _MODEL_REGISTRY[arch]
+        assert [e.modalities for e in spec.encoders] == [("image", "video")]
+        assert spec.mm_processor == "freetoken.mm.processors.qwen4:Qwen4MMProcessor"
+
+
 def test_a_family_without_registered_encoders_is_served_text_only(monkeypatch):
     import freetoken.engine.config as engine_config
     from dataclasses import replace

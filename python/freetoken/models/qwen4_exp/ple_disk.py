@@ -16,7 +16,7 @@ from typing import Sequence
 import safetensors
 import torch
 
-from freetoken.mm import MM_PAD_SHIFT_VALUE, restore_placeholder
+from freetoken.mm import MM_PAD_SHIFT_VALUE, MM_VIDEO_PAD_SHIFT_VALUE, restore_placeholder
 
 from freetoken.core import Batch
 from freetoken.kernel.pinned import alloc_pinned_tensor
@@ -269,6 +269,7 @@ class DiskRowTable:
         self.scale = source.scale
         self.eos_token_id = int(hash_constants["eos_token_id"])
         self.image_token_id = hash_constants.get("image_token_id")
+        self.video_token_id = hash_constants.get("video_token_id")
         sizes = [int(x) for x in hash_constants["per_head_vocab_sizes"]]
         offsets = [int(x) for x in hash_constants["per_head_offsets"]]
         need = max(o + s for o, s in zip(offsets, sizes))
@@ -431,12 +432,15 @@ class DiskRowTable:
     def _ple_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.image_token_id is None:
             return input_ids
-        return restore_placeholder(input_ids, self.image_token_id)
+        return restore_placeholder(input_ids, self.image_token_id, self.video_token_id)
 
     def _ple_context(self, ids: torch.Tensor, position: int) -> list[int]:
+        context = _context(ids, position, self.eos_token_id)
         if self.image_token_id is None:
-            return _context(ids, position, self.eos_token_id)
-        return [self.image_token_id if t >= MM_PAD_SHIFT_VALUE else t for t in _context(ids, position, self.eos_token_id)]
+            return context
+        if self.video_token_id is not None:
+            context = [self.video_token_id if t >= MM_VIDEO_PAD_SHIFT_VALUE else t for t in context]
+        return [self.image_token_id if t >= MM_PAD_SHIFT_VALUE else t for t in context]
 
     def host_fill_batch(self, batch: Batch, use_graph: bool):
         """Stage this batch's rows; returns the deferred fill for wait-sync without a worker."""

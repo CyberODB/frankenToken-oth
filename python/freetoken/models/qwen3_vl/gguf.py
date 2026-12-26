@@ -32,6 +32,9 @@ _PROJECTOR = "qwen3vl_merger"
 _IMAGE_TOKEN = "<|image_pad|>"
 # preprocessor_config.json of the HF releases; the mmproj does not store the pixel limits
 _IMAGE_SIZE = {"shortest_edge": 65536, "longest_edge": 16777216}
+_VIDEO_TOKEN = "<|video_pad|>"
+# video_preprocessor_config.json of Qwen/Qwen4-35B-A3B, keyed by the tokenizer pre that tells Qwen4 from Qwen3.8-Flash-Next
+_VIDEO_SIZE = {"qwen4": {"shortest_edge": 4096, "longest_edge": 25165824}}
 
 _TOP = {
     "v.patch_embd.bias": "patch_embed.proj.bias",
@@ -130,6 +133,11 @@ def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, 
         "image_mean": [float(v) for v in kv("image_mean")],
         "image_std": [float(v) for v in kv("image_std")],
     }
+    video_size = _VIDEO_SIZE.get(text_md.get("tokenizer.ggml.pre"))
+    if video_size is not None and _VIDEO_TOKEN in tokens:
+        hf_fields["video_token_id"] = tokens.index(_VIDEO_TOKEN)
+        hf_fields["video_preprocessor_config"] = {**preprocessor, "size": dict(video_size)}
+        del hf_fields["video_preprocessor_config"]["image_processor_type"]
     return hf_fields, preprocessor
 
 

@@ -8,7 +8,7 @@ import importlib
 import io
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -73,6 +73,8 @@ class MMProcessor(ABC):
 
     # the token sequence the chat template renders once per image
     placeholder: list[int]
+    # the same for a video; None: the family takes no video
+    video_placeholder: list[int] | None = None
 
     def __init__(self, model_path: str, mm: MultimodalConfig) -> None:
         self.model_path = model_path
@@ -109,10 +111,25 @@ class MMProcessor(ABC):
     def dummy_items(self, dtype: torch.dtype, device: torch.device) -> list[MMItem]:
         """The smallest encodable item of each modality the family serves, for warming the encoders."""
 
-    def apply(self, input_ids: torch.Tensor, images: list[bytes]) -> MMResult:
-        """Swap each image placeholder for its replacement sequence and precompute rope positions."""
+    def process_video(self, raw: bytes) -> list[MMItem]:
+        """The items of one video in prompt order, each with feature and hash; only families that set video_placeholder take video."""
+        raise NotImplementedError
+
+    def video_replacement(self, item: MMItem, encode_text: Callable[[str], list[int]]) -> PromptReplacement:
+        """The token sequence one item of a video adds in place of the video's placeholder; encode_text tokenizes with control tokens recognized."""
+        raise NotImplementedError
+
+    def apply(
+        self,
+        input_ids: torch.Tensor,
+        images: list[bytes] | None,
+        videos: list[bytes] | None = None,
+        encode_text: Callable[[str], list[int]] | None = None,
+    ) -> MMResult:
+        """Swap each image and video placeholder for its replacement sequence and precompute rope positions; encode_text is needed for videos."""
         from PIL import Image
 
+        images, videos = images or [], videos or []
         ids = input_ids.tolist()
         target = self.placeholder
         slots = _find_all(ids, target)
@@ -121,24 +138,40 @@ class MMProcessor(ABC):
                 f"prompt renders {len(slots)} image placeholders but the request "
                 f"carries {len(images)} images"
             )
+        if videos and self.video_placeholder is None:
+            raise ValueError("video input is not supported for this model")
+        video_slots = _find_all(ids, self.video_placeholder) if self.video_placeholder else []
+        if len(video_slots) != len(videos):
+            raise ValueError(
+                f"prompt renders {len(video_slots)} video placeholders but the request "
+                f"carries {len(videos)} videos"
+            )
 
         pils = [Image.open(io.BytesIO(raw)).convert("RGB") for raw in images]
-        items = self.process(pils)
+        # (slot, placeholder length, the items that fill it with their token sequences), images and videos in prompt order
+        media = [(slot, len(target), [(item, self.prompt_replacement(item))]) for slot, item in zip(slots, self.process(pils) if pils else [])]
+        for slot, raw in zip(video_slots, videos):
+            filled = [(item, self.video_replacement(item, encode_text)) for item in self.process_video(raw)]
+            media.append((slot, len(self.video_placeholder), filled))
+        media.sort(key=lambda m: m[0])
+
+        items: list[MMItem] = []
         out: list[int] = []
         cursor = 0
-        for slot, item in zip(slots, items):
-            repl = self.prompt_replacement(item)
+        for slot, width, filled in media:
             out.extend(ids[cursor:slot])
-            base = len(out)
-            full = list(repl.full)
-            spans = repl.embed_spans()
-            # embedding slots carry the content pad id so radix keys and the model's scatter mask see the image
-            for lo, hi in spans:
-                full[lo:hi] = [item.pad_value] * (hi - lo)
-            out.extend(full)
-            item.offsets = [[base + lo, base + hi] for lo, hi in spans]
-            item.validate()
-            cursor = slot + len(target)
+            for item, repl in filled:
+                base = len(out)
+                full = list(repl.full)
+                spans = repl.embed_spans()
+                # embedding slots carry the content pad id so radix keys and the model's scatter mask see the image
+                for lo, hi in spans:
+                    full[lo:hi] = [item.pad_value] * (hi - lo)
+                out.extend(full)
+                item.offsets = [[base + lo, base + hi] for lo, hi in spans]
+                item.validate()
+                items.append(item)
+            cursor = slot + width
         out.extend(ids[cursor:])
         new_ids = torch.tensor(out, dtype=input_ids.dtype)
 

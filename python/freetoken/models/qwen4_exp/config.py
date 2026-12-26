@@ -46,6 +46,7 @@ class Qwen4ExpArgs:
     index_budget: int
     index_ratio: int
     image_token_id: int | None = None
+    video_token_id: int | None = None
     # GGUF stores ssm_out with its value-head columns in llama.cpp's tiled order
     gdn_out_heads_tiled: bool = False
     # a DFlash tap of layer i merges that layer's output streams with layer i+1's attention mix when True, with a plain mean when False
@@ -241,6 +242,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
         index_budget=int(text.indexer_budget),
         index_ratio=int(text.indexer_compress_ratio),
         image_token_id=getattr(hf_config, "image_token_id", None),
+        video_token_id=getattr(hf_config, "video_token_id", None),
         dflash_tap_via_attn_mix=tap_via_attn_mix,
     )
 

@@ -233,6 +233,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 "per_head_offsets": emb.ngram_heads_offsets.tolist(),
                 "eos_token_id": args.ngram_boundary_token_id,
                 "image_token_id": args.image_token_id,
+                "video_token_id": args.video_token_id,
             }
             rows = engine_config.decode_rows_per_req
             disk_table = DiskRowTable(

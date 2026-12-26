@@ -220,6 +220,23 @@ def test_user_msg_with_mm_items_survives_the_wire():
     assert out.mrope_positions.shape == (3, 16) and out.mrope_delta == -3
 
 
+def test_a_video_block_survives_the_wire():
+    from freetoken.mm import MM_VIDEO_PAD_SHIFT_VALUE, mm_pad_value
+
+    item = MMItem(
+        modality="video", hash=0x1234ABCD, pad_value=mm_pad_value(0x1234ABCD, "video"), offsets=[[7, 11]],
+        feature=torch.randn(16, 1536, dtype=torch.bfloat16), model_specific_data={"grid_thw": [1, 4, 4], "seconds": 84.75},
+    )  # fmt: skip
+    ids = torch.arange(16, dtype=torch.int32)
+    ids[7:11] = item.pad_value
+    out = BaseBackendMsg.decoder(UserMsg(uid=9, input_ids=ids, sampling_params=SamplingParams(), mm_items=[item]).encoder())
+    got = out.mm_items[0]
+    assert (got.modality, got.hash, got.pad_value, got.offsets) == ("video", item.hash, item.pad_value, [[7, 11]])
+    assert got.pad_value >= MM_VIDEO_PAD_SHIFT_VALUE and torch.equal(out.input_ids, ids)
+    assert got.grid_thw == [1, 4, 4] and got.seconds == 84.75
+    assert torch.equal(got.feature, item.feature)
+
+
 def test_mm_item_shape_rules():
     t = torch.zeros(2, 4)
     item = MMItem(modality="image", hash=1, pad_value=1, offsets=[[3, 5], [9, 12]], feature=t)

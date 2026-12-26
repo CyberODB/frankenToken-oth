@@ -180,7 +180,7 @@ class _RecordingStore:
         return self.store.cache_stats()
 
 
-def _host_table(store, args, ahead, *, image_token_id=None, max_tokens=64):
+def _host_table(store, args, ahead, *, image_token_id=None, video_token_id=None, max_tokens=64):
     """The host half of a DiskRowTable, ordinary memory in place of the pinned buffers."""
     from freetoken.models.qwen4_exp.ple_disk import DiskRowTable
 
@@ -190,7 +190,7 @@ def _host_table(store, args, ahead, *, image_token_id=None, max_tokens=64):
     table._max_eager_tokens = max_tokens
     table._worker = table._pending = None
     table._failed = table._wait_sync = False
-    table.eos_token_id, table.image_token_id = EOS, image_token_id
+    table.eos_token_id, table.image_token_id, table.video_token_id = EOS, image_token_id, video_token_id
     table._eager_pinned = [torch.zeros(max_tokens * table._token_bytes, dtype=torch.uint8) for _ in range(2)]
     table._eager_read = [SimpleNamespace(synchronize=lambda: None)] * 2
     table._eager_slot = 0
@@ -201,10 +201,10 @@ def _drain(ahead):
     ahead._worker.submit(lambda: None).result(timeout=20)
 
 
-@pytest.mark.parametrize("with_image", [False, True])
-def test_read_ahead_asks_for_what_the_next_chunk_stages(tmp_path, with_image):
+@pytest.mark.parametrize("media", [None, "image", "video"])
+def test_read_ahead_asks_for_what_the_next_chunk_stages(tmp_path, media):
     from freetoken.core import SamplingParams
-    from freetoken.mm import MM_PAD_SHIFT_VALUE
+    from freetoken.mm import mm_pad_value
     from freetoken.models.qwen4_exp.ple_disk import RowReadAhead
     from freetoken.scheduler.utils import PendingReq
 
@@ -215,13 +215,16 @@ def test_read_ahead_asks_for_what_the_next_chunk_stages(tmp_path, with_image):
     plain, _, _ = _make_store(tmp_path, write=False)
     main, second = _RecordingStore(main), _RecordingStore(second)
     ahead = RowReadAhead(second, args.num_ngram_heads * args.ngram_head_dim, piece_tokens=3)
-    table = _host_table(main, args, ahead, image_token_id=9 if with_image else None, max_tokens=CHUNK)
+    token_ids = {"image": 9, "video": 8}
+    table = _host_table(
+        main, args, ahead, image_token_id=9 if media else None, video_token_id=8 if media else None, max_tokens=CHUNK
+    )
 
     prompt = torch.randint(10, 400, (3 * CHUNK + 5,), generator=torch.Generator().manual_seed(3), dtype=torch.int32)
     hashed = prompt.clone()
-    if with_image:  # pad ids across a chunk border, so they are in the tokens and in the two context ids
-        prompt[CHUNK - 2 : CHUNK + 3] = MM_PAD_SHIFT_VALUE + 12345
-        hashed[CHUNK - 2 : CHUNK + 3] = 9
+    if media:  # pad ids across a chunk border, so they are in the tokens and in the two context ids
+        prompt[CHUNK - 2 : CHUNK + 3] = mm_pad_value(12345, media)
+        hashed[CHUNK - 2 : CHUNK + 3] = token_ids[media]
     cm, _tm, _dm, pm = _build_managers(num_pages=64)
     pm.pending_list = [PendingReq(uid=1, input_ids=prompt, sampling_params=SamplingParams(max_tokens=4))]
     asked, lengths = None, []

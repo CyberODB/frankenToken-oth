@@ -79,6 +79,7 @@ class TokenizeMsg(BaseTokenizerMsg):
     tools: List[Dict[str, Any]] | None = None
     images: List[bytes] | None = None
     inline_system_policy: str | None = None
+    videos: List[bytes] | None = None
 
 
 @dataclass
