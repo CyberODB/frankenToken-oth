@@ -49,17 +49,22 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            images = msg.images
+            images, videos = msg.images, msg.videos
             if isinstance(msg.text, list):
-                messages, kwargs, images = self._chat_inputs(msg)
+                messages, kwargs, images, videos = self._chat_inputs(msg)
                 ids = self.renderer.render_ids(messages, msg.tools, kwargs, images=images)
             else:
                 ids = self.tokenizer.encode(msg.text)
             input_ids = torch.tensor(ids, dtype=torch.int32)
-            if images:
+            if images or videos:
                 if self.mm_processor is None:
-                    raise ValueError("image input is not supported for this model")
-                mm = self.mm_processor.apply(input_ids, images)
+                    raise ValueError(f"{'image' if images else 'video'} input is not supported for this model")
+                if videos:
+                    if self.mm_processor.video_placeholder is None:
+                        raise ValueError("video input is not supported for this model")
+                    mm = self.mm_processor.apply(input_ids, images, videos, self._encode_control_text)
+                else:
+                    mm = self.mm_processor.apply(input_ids, images)
                 results.append(
                     UserMsg(
                         uid=msg.uid,
@@ -76,6 +81,10 @@ class TokenizeManager:
                 )
         return results
 
+    def _encode_control_text(self, text: str) -> list[int]:
+        """Token ids of server-written text, control tokens such as <|vision_start|> recognized."""
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
         validate a request before committing an SSE stream. Sanitizes
@@ -84,11 +93,14 @@ class TokenizeManager:
         resolve it identically."""
         if not isinstance(msg.text, list):
             return msg.text
-        messages, kwargs, images = self._chat_inputs(msg)
+        messages, kwargs, images, _ = self._chat_inputs(msg)
         return self.renderer.render_text(messages, msg.tools, kwargs, images=images)
 
-    def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any], list[bytes] | None]:
-        images = msg.images
+    def _chat_inputs(
+        self, msg: TokenizeMsg
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], list[bytes] | None, list[bytes] | None]:
+        """(messages, template kwargs, images, videos) as rendered."""
+        images, videos = msg.images, msg.videos
         if self.renderer.resolves_effort:
             messages, kwargs = self.renderer.prepare_request(msg.text, msg.chat_template_kwargs)
         else:
@@ -105,10 +117,15 @@ class TokenizeManager:
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
                 # A system message moved past tool results can join runs that prepare_request orders by call, so order them again
-                messages, images = reorder_with_images(
-                    messages, images, lambda m: self.renderer.prepare_request(m, msg.chat_template_kwargs)[0]
-                )
-        return messages, kwargs, images
+                def reorder(m: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    nonlocal videos
+                    m, videos = reorder_with_images(
+                        m, videos, lambda m: self.renderer.prepare_request(m, msg.chat_template_kwargs)[0], "video"
+                    )
+                    return m
+
+                messages, images = reorder_with_images(messages, images, reorder)
+        return messages, kwargs, images, videos
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -190,9 +207,10 @@ def reorder_with_images(
     messages: list[dict[str, Any]],
     images: list[bytes] | None,
     reorder: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    kind: str = "image",
 ) -> tuple[list[dict[str, Any]], list[bytes] | None]:
-    """``reorder(messages)``, with ``images`` permuted to stay with the image parts they fill."""
-    parts = image_parts(messages)
+    """``reorder(messages)``, with ``images`` permuted to stay with the image parts they fill; ``kind`` "video" does it for videos."""
+    parts = image_parts(messages, kind)
     if not images or len(parts) != len(images):
         return reorder(messages), images
     tag = "freetoken_image_index"
@@ -200,16 +218,16 @@ def reorder_with_images(
         part[tag] = k
     try:
         messages = reorder(messages)
-        order = [part.pop(tag) for part in image_parts(messages)]
+        order = [part.pop(tag) for part in image_parts(messages, kind)]
     finally:
         for part in parts:
             part.pop(tag, None)
     return messages, [images[k] for k in order]
 
 
-def image_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def image_parts(messages: list[dict[str, Any]], kind: str = "image") -> list[dict[str, Any]]:
     return [
         part
         for message in messages if isinstance(message.get("content"), list)
-        for part in message["content"] if isinstance(part, dict) and part.get("type") == "image"
+        for part in message["content"] if isinstance(part, dict) and part.get("type") == kind
     ]

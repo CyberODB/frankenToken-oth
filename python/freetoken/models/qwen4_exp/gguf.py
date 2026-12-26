@@ -199,6 +199,7 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         model_type="qwen4_moe" if md.get("tokenizer.ggml.pre") == "qwen4" else "qwen4_exp",
         architectures=list(shim.architectures),
         image_token_id=None if image_token_id is None else int(image_token_id),
+        video_token_id=getattr(shim, "video_token_id", None),
         vision_config=getattr(shim, "vision_config", None),
     )
     config = parse_config(hf_like)

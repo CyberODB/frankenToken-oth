@@ -74,6 +74,22 @@ def load_image_processor(model_path: str) -> Any:
     return AutoImageProcessor.from_pretrained(model_path)
 
 
+def load_video_processor(model_path: str) -> Any:
+    """The checkpoint's video processor; a GGUF builds it from the video_preprocessor_config its family derives."""
+    from freetoken.models.gguf.reader import gguf_config_source
+
+    if gguf_config_source(model_path) is not None:
+        from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+
+        config = cached_load_hf_config(model_path).hf_fields.get("video_preprocessor_config")
+        if config is None:
+            raise ValueError(f"{model_path}: this GGUF's family declares no video preprocessing")
+        return Qwen3VLVideoProcessor.from_dict(dict(config))
+    from transformers import AutoVideoProcessor
+
+    return AutoVideoProcessor.from_pretrained(model_path)
+
+
 def load_eos_token_ids(
     model_path: str, tokenizer: PreTrainedTokenizerBase
 ) -> FrozenSet[int]:

@@ -1,4 +1,4 @@
-"""Client-supplied image handling: ref collection, the accept gate, and byte fetching.
+"""Client-supplied image and video handling: ref collection, the accept gate, and byte fetching.
 
 Raises plain ValueError on bad input; the server layer maps it to its wire error type.
 """
@@ -12,17 +12,27 @@ if TYPE_CHECKING:
     from freetoken.server.args import ServerArgs
 
 _MAX_IMAGE_BYTES = 32 << 20
+_MAX_VIDEO_BYTES = 256 << 20
 
 
 def collect_image_refs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Pop the image refs out of rendered messages in prompt order; the bare {"type": "image"} parts stay for the chat template."""
+    return _collect_refs(messages, "image")
+
+
+def collect_video_refs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """collect_image_refs for {"type": "video"} parts."""
+    return _collect_refs(messages, "video")
+
+
+def _collect_refs(messages: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     refs: list[dict[str, Any]] = []
     for m in messages:
         content = m.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if isinstance(part, dict) and part.get("type") == "image":
+            if isinstance(part, dict) and part.get("type") == kind:
                 ref = part.pop("freetoken_ref", None)
                 if ref:
                     refs.append(ref)
@@ -38,6 +48,17 @@ def image_reject_reason(config: ServerArgs) -> str | None:
     if "vision" in config.mm.disabled_encoders:
         return "image input is disabled on this server (--mm-disable)"
     return "the served model has no vision support"
+
+
+def video_reject_reason(config: ServerArgs) -> str | None:
+    """image_reject_reason for video inputs."""
+    if "video" in config.served_modalities:
+        return None
+    if config.mm.text_model_only:
+        return "video input is disabled on this server (--text-model-only)"
+    if "vision" in config.mm.disabled_encoders:
+        return "video input is disabled on this server (--mm-disable)"
+    return "the served model has no video support"
 
 
 def _check_media_domain(url: str, config: ServerArgs) -> None:
@@ -56,7 +77,7 @@ def _check_media_domain(url: str, config: ServerArgs) -> None:
         )
 
 
-def _load_local_media(url: str, config: ServerArgs) -> bytes:
+def _load_local_media(url: str, config: ServerArgs, max_bytes: int | None = None) -> bytes:
     """Read a file:// ref; the resolved path must be a strict subpath of --allowed-local-media-path."""
     from pathlib import Path
     from urllib.parse import urlparse
@@ -77,6 +98,8 @@ def _load_local_media(url: str, config: ServerArgs) -> bytes:
             f"the file path {filepath} must be a subpath of "
             f"--allowed-local-media-path {root}"
         )
+    if max_bytes is not None and resolved.stat().st_size > max_bytes:
+        raise ValueError(f"the file exceeds {max_bytes} bytes")
     return resolved.read_bytes()
 
 
@@ -112,4 +135,47 @@ async def fetch_image_bytes(refs: list[dict[str, Any]], config: ServerArgs) -> l
     return out
 
 
-__all__ = ["collect_image_refs", "fetch_image_bytes", "image_reject_reason"]
+async def fetch_video_bytes(refs: list[dict[str, Any]], config: ServerArgs) -> list[bytes]:
+    """fetch_image_bytes for videos: the same sources and gates, with one size limit on every source, checked before a file or URL is read whole."""
+    out: list[bytes] = []
+    for ref in refs:
+        data = ref.get("data") or ""
+        try:
+            if ref.get("kind") == "b64" or data.startswith("data:"):
+                encoded = data.split(",", 1)[1] if data.startswith("data:") else data
+                if len(encoded) // 4 * 3 > _MAX_VIDEO_BYTES + 3:
+                    raise ValueError(f"video exceeds {_MAX_VIDEO_BYTES} bytes")
+                out.append(base64.b64decode(encoded))
+            elif data.startswith(("http://", "https://")):
+                _check_media_domain(data, config)
+                import httpx
+
+                # redirect targets are not re-checked against the allowlist
+                async with (
+                    httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client,
+                    client.stream("GET", data) as resp,
+                ):
+                    resp.raise_for_status()
+                    body = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        body += chunk
+                        if len(body) > _MAX_VIDEO_BYTES:
+                            raise ValueError(f"video exceeds {_MAX_VIDEO_BYTES} bytes")
+                    out.append(bytes(body))
+            elif data.startswith("file://"):
+                out.append(_load_local_media(data, config, _MAX_VIDEO_BYTES))
+            else:
+                raise ValueError("unsupported video source (expect http(s)/file url or base64)")
+        except Exception as exc:  # noqa: BLE001 -- input-driven, client-classifiable
+            raise ValueError(f"could not load video: {exc}") from exc
+    return out
+
+
+__all__ = [
+    "collect_image_refs",
+    "collect_video_refs",
+    "fetch_image_bytes",
+    "fetch_video_bytes",
+    "image_reject_reason",
+    "video_reject_reason",
+]

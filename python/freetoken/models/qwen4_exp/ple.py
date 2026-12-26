@@ -335,10 +335,10 @@ def build_ple_metadata(
         f"ple_ngram_ctx holds {context_pool.shape[-1]} ids, config wants {ctx_len}"
     )
     fla = getattr(batch, "fla_metadata", None)
-    # image rows hash as the placeholder token, never as the content pad ids
+    # image and video rows hash as their placeholder token, never as the content pad ids
     input_ids = batch.input_ids
     if args.image_token_id is not None:
-        input_ids = restore_placeholder(input_ids, args.image_token_id)
+        input_ids = restore_placeholder(input_ids, args.image_token_id, args.video_token_id)
 
     if batch.is_decode and fla is not None:
         slots = fla.cache_indices.long()

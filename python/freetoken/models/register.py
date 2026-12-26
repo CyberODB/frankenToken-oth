@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -48,8 +48,10 @@ class ModelSpec:
 _LANGUAGE_MODEL_ROOT = (("model", "model.language_model"),)
 _QWEN_VL_ROOTS = _LANGUAGE_MODEL_ROOT + (("visual", "model.visual"),)
 _QWEN_VL_PROCESSOR = "freetoken.mm.processors.qwen_vl:QwenVLMMProcessor"
-# TODO: video once the processor samples frames; the tower already takes grid_thw with t > 1
+# TODO: video for the other Qwen VL families; their timestamps, sampling and frame order are not checked against their processors
 _QWEN_VL_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
+_QWEN4_PROCESSOR = "freetoken.mm.processors.qwen4:Qwen4MMProcessor"
+_QWEN4_ENCODERS = (EncoderSpec("vision", "vision_config", ("image", "video")),)
 _DFLASH2 = ("dflash", "freetoken.models.dflash:DFlash2DraftModel")
 _QWEN3_5_DRAFTS = (("mtp", "freetoken.models.qwen3_5_moe.mtp:Qwen3_5MTPDraft"), _DFLASH2)
 _QWEN4_EXP_DRAFTS = (("mtp", "freetoken.models.qwen4_exp.mtp:Qwen4ExpMTPDraft"), _DFLASH2)
@@ -420,15 +422,15 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.qwen4_exp",
         "Qwen4ExpForConditionalGeneration",
         checkpoint_roots=_QWEN_VL_ROOTS,
-        mm_processor=_QWEN_VL_PROCESSOR,
-        encoders=_QWEN_VL_ENCODERS,
+        mm_processor=_QWEN4_PROCESSOR,
+        encoders=_QWEN4_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
         tokenizer_subfolder="tokenizer-compat",
     ),
     # llama.cpp qwen4exp GGUF (Qwen3.8-Flash-Next) and the same architecture with Qwen4's tokenizer
     "Qwen4ExpGGUFForCausalLM": _QWEN4_EXP_GGUF,
-    "Qwen4MoeGGUFForCausalLM": _QWEN4_EXP_GGUF,
+    "Qwen4MoeGGUFForCausalLM": replace(_QWEN4_EXP_GGUF, mm_processor=_QWEN4_PROCESSOR, encoders=_QWEN4_ENCODERS),
     # Dense Qwen3.x (no "Moe" in the arch name, num_experts==0, e.g. Qwen3.6-27B). Shares the
     # qwen3_5_moe package: the decoder routes its MLP through the dense Qwen3_5DenseMLP and the
     # loader handles the compressed-tensors NVFP4 layout.

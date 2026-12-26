@@ -647,7 +647,7 @@ def parse_args(
         "--allowed-media-domains",
         type=str,
         default=ServerArgs.allowed_media_domains,
-        help="Comma-separated hostname allowlist for client-supplied image URLs. "
+        help="Comma-separated hostname allowlist for client-supplied image and video URLs. "
         "Empty (default) allows any domain.",
     )
 
@@ -655,7 +655,7 @@ def parse_args(
         "--allowed-local-media-path",
         type=str,
         default=ServerArgs.allowed_local_media_path,
-        help="Directory that file:// image refs may be read from. "
+        help="Directory that file:// image and video refs may be read from. "
         "Unset (default) rejects local files.",
     )
 

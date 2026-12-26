@@ -24,7 +24,14 @@ from typing import Any
 from . import request_ring
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg
-from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
+from freetoken.mm.media import (
+    collect_image_refs,
+    collect_video_refs,
+    fetch_image_bytes,
+    fetch_video_bytes,
+    image_reject_reason,
+    video_reject_reason,
+)
 from freetoken.tokenizer.effort import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
 from freetoken.tokenizer.renderers import ChatRenderError, join_text_parts
@@ -311,7 +318,7 @@ def _render_message(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def _content_parts(parts: list[Any]) -> list[dict[str, Any]]:
-    """Text parts and {"type": "image"} parts (source kept under freetoken_ref)."""
+    """Text parts and {"type": "image"} / {"type": "video"} parts (source kept under freetoken_ref)."""
     out: list[dict[str, Any]] = []
     for part in parts:
         ptype = part.get("type") if isinstance(part, dict) else None
@@ -325,7 +332,14 @@ def _content_parts(parts: list[Any]) -> list[dict[str, Any]]:
             if not url:
                 raise ValueError("image content part carries no url")
             out.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
-        elif ptype == "image" and isinstance(part.get("freetoken_ref"), dict):
+        elif ptype == "video_url":
+            url = part.get("video_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if not url:
+                raise ValueError("video content part carries no url")
+            out.append({"type": "video", "freetoken_ref": {"kind": "url", "data": url}})
+        elif ptype in ("image", "video") and isinstance(part.get("freetoken_ref"), dict):
             out.append(part)
         else:
             raise ValueError(f"Unsupported content part type: {ptype}")
@@ -338,6 +352,16 @@ async def _resolve_images(refs: list[dict[str, Any]], state: Any) -> list[bytes]
         raise GenerationError(reason)
     try:
         return await fetch_image_bytes(refs, state.config)
+    except ValueError as exc:
+        raise GenerationError(str(exc)) from exc
+
+
+async def _resolve_videos(refs: list[dict[str, Any]], state: Any) -> list[bytes]:
+    """Gate and fetch a request's videos; every failure is a GenerationError."""
+    if reason := video_reject_reason(state.config):
+        raise GenerationError(reason)
+    try:
+        return await fetch_video_bytes(refs, state.config)
     except ValueError as exc:
         raise GenerationError(str(exc)) from exc
 
@@ -379,6 +403,8 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
     spec.messages, spec.chat_template_kwargs = _prepare_request(spec.messages, spec.chat_template_kwargs, state)
     refs = collect_image_refs(spec.messages)
     images = await _resolve_images(refs, state) if refs else None
+    refs = collect_video_refs(spec.messages)
+    videos = await _resolve_videos(refs, state) if refs else None
     uid = state.new_user()
     await state.send_one(
         TokenizeMsg(
@@ -388,6 +414,7 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
             chat_template_kwargs=spec.chat_template_kwargs,
             tools=spec.template_tools,
             images=images,
+            videos=videos,
             inline_system_policy=spec.inline_system_policy,
         )
     )
@@ -417,6 +444,8 @@ async def count_prompt_tokens(
     messages, chat_template_kwargs = _prepare_request(messages, chat_template_kwargs, state)
     refs = collect_image_refs(messages)
     images = await _resolve_images(refs, state) if refs else None
+    refs = collect_video_refs(messages)
+    videos = await _resolve_videos(refs, state) if refs else None
     msg = TokenizeMsg(
         uid=0,
         text=messages,
@@ -424,6 +453,7 @@ async def count_prompt_tokens(
         chat_template_kwargs=chat_template_kwargs,
         tools=tools,
         images=images,
+        videos=videos,
         inline_system_policy=inline_system_policy,
     )
     manager = await asyncio.to_thread(state.frontend_tokenizer)  # init failure -> server fault
@@ -788,13 +818,13 @@ class _AckView:
 
 
 def _has_image_parts(messages: list) -> bool:
-    """Any image in the conversation. Read-only: submit_generation's collect_image_refs has
-    already popped the refs, leaving bare {"type": "image"} parts (and a client's own
+    """Any image or video in the conversation. Read-only: submit_generation's collect_image_refs has
+    already popped the refs, leaving bare {"type": "image"} / {"type": "video"} parts (and a client's own
     image_url parts may still be there when no adapter converted them)."""
     for m in messages:
         content = m.get("content") if isinstance(m, dict) else None
         if isinstance(content, list) and any(
-            isinstance(p, dict) and p.get("type") in ("image", "image_url", "input_image")
+            isinstance(p, dict) and p.get("type") in ("image", "image_url", "input_image", "video", "video_url")
             for p in content
         ):
             return True
@@ -807,7 +837,7 @@ async def _acks_with_think_budget(
     """``state.wait_for_ack(uid)``, plus the thinking budget (see think_budget.py): when the
     reasoning breaks the budget, abort ``uid``, re-submit the raw prompt with the reasoning so
     far and a forced ``</think>``, and go on with the new request's acks. Off unless the
-    FREETOKEN_THINK_* variables are set; never applied to image requests."""
+    FREETOKEN_THINK_* variables are set; never applied to image or video requests."""
     import contextlib
     import copy
     import logging
