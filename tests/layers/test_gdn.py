@@ -113,15 +113,28 @@ def _ref_out(ref, hidden: torch.Tensor) -> torch.Tensor:
     return ref(hidden.float().unsqueeze(0))[0]
 
 
+def _set_fused(monkeypatch, on: bool) -> list:
+    """Picks the prefill kernels; the returned list gets one entry per call of the fused ones."""
+    from freetoken.kernel.fla import gdn_fused
+
+    calls, real = [], gdn_fused.fused_gated_delta_rule
+    monkeypatch.setenv("FREETOKEN_GDN_FUSED", "1" if on else "0")
+    monkeypatch.setattr(gdn_fused, "fused_gated_delta_rule", lambda **kw: calls.append(1) or real(**kw))
+    return calls
+
+
 # 3:1 with sigmoid is Qwen3.8-Flash-Next; the sigmoid case also catches a layer that ignores output_gate (the default is silu)
+@pytest.mark.parametrize("fused", [False, True], ids=["chunk", "fused"])
 @pytest.mark.parametrize("ratio,output_gate", [(2, "silu"), (3, "sigmoid")])
-def test_prefill_decode_and_verify_match_reference(monkeypatch, ratio, output_gate):
+def test_prefill_decode_and_verify_match_reference(monkeypatch, ratio, output_gate, fused):
     """bs=3 ragged prefill, a decode step, a verify of K+1 rows committed at a different accept count per request, then another decode step.
     Each step is checked against the reference over the request's whole sequence so far, so a state that did not survive a step, or a verify that wrote the live state, shows up in the next one."""
+    calls = _set_fused(monkeypatch, fused)
     op, ref = _make_layer(ratio, output_gate, seed=ratio)
     ctx = _ctx(monkeypatch, ratio)
     lengths = [128, 1000, 37]
     seqs, reqs, out = _prefill(op, ctx, lengths, seed=13)
+    assert len(calls) == fused
 
     off = 0
     for h, n in zip(seqs, lengths):
@@ -157,3 +170,45 @@ def test_prefill_decode_and_verify_match_reference(monkeypatch, ratio, output_ga
     for i, h in enumerate(seqs):
         want = _ref_out(ref, torch.cat([h, last[i:i + 1]]))[-1]
         torch.testing.assert_close(dec[i].float(), want, rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.parametrize("ratio", [2, 3])
+def test_fused_prefill_matches_chunk_path(monkeypatch, ratio):
+    """The fused prefill kernels against the shipped ones on a prompt read in two pieces: output, live state and the prefix-cache snapshot.
+    The third request is too short for a snapshot and the fourth is not, so a snapshot row taken by the wrong index shows."""
+    op, _ = _make_layer(ratio, "sigmoid", seed=ratio)
+    pieces = [[128, 1000, 37, 65], [200, 64, 30, 129]]
+    torch.manual_seed(29)
+    hidden = [torch.randn(sum(p), HIDDEN, device=DEV, dtype=torch.bfloat16) for p in pieces]
+
+    def run(fused: bool):
+        calls = _set_fused(monkeypatch, fused)
+        ctx = _ctx(monkeypatch, ratio, num_slots=16)
+        got, done = [], [0] * len(pieces[0])
+        for step, (lengths, h) in enumerate(zip(pieces, hidden)):
+            reqs = [
+                Req(input_ids=torch.zeros(c + n, dtype=torch.int32), table_idx=i + 1, cached_len=c, output_len=1, uid=i,
+                    sampling_params=SamplingParams(), cache_handle=None, mamba_ping_pong=(5 + 2 * i, 6 + 2 * i), mamba_next_track_idx=step)
+                for i, (c, n) in enumerate(zip(done, lengths))
+            ]
+            batch = Batch(reqs=reqs, phase="prefill")
+            batch.padded_reqs = reqs
+            with ctx.forward_batch(batch):
+                got.append(op.forward(h).float())
+            done = [c + n for c, n in zip(done, lengths)]
+            tracked = [r.mamba_ping_pong[step] for r, n in zip(reqs, lengths) if n > 64]
+            assert batch.fla_metadata.track_dst.tolist() == tracked
+        monkeypatch.undo()
+        assert len(calls) == len(pieces) * fused
+        pool = ctx.linear_state_pool
+        return got, pool.recurrent_states[0].clone(), pool.conv_states[0].clone()
+
+    (out_a, rec_a, conv_a), (out_b, rec_b, conv_b) = run(False), run(True)
+    for a, b in zip(out_a, out_b):
+        torch.testing.assert_close(b, a, rtol=RTOL, atol=ATOL)
+    assert torch.equal(conv_a, conv_b)
+    # per slot: live ones 1-4, snapshots 5-12; a slot nothing wrote is the same on both sides
+    for slot in range(1, 13):
+        a, b = rec_a[slot].float(), rec_b[slot].float()
+        assert (a - b).norm() <= 1e-2 * a.norm(), f"slot {slot}"
+    assert not torch.equal(rec_a[5], rec_a[7])

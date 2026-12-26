@@ -13,6 +13,8 @@ Kernel code is intentionally "dirty" (pure triton, sglang lineage) and lives her
 Public entry points:
 - ``chunk_gated_delta_rule`` — chunked prefill; reads/writes the recurrent state pool
   in place by ``initial_state_indices``, with optional in-kernel q/k l2norm.
+- ``gdn_fused.fused_gated_delta_rule`` -- the same prefill in three launches with less memory traffic. On by
+  default; ``FREETOKEN_GDN_FUSED=0`` turns it off (``file``: on while ``~/.freetoken/gdn_fused.on`` exists).
 - ``fused_sigmoid_gating_delta_rule_update`` — single-token decode; gating + in-kernel
   l2norm + delta-rule update + per-slot state read/write, all in one kernel.
 - ``gdn_state_replay`` -- speculative commit: re-runs the accepted verify tokens from the
