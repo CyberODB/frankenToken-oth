@@ -6,6 +6,7 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <type_traits>
 
 #include "kernels.h"
 #include "split_merge.cuh"
@@ -1271,6 +1272,392 @@ __global__ __launch_bounds__(128) void sparse_wmma(
     }
   }
 }
+
+// FreeToken addition (not in vLLM): sparse_direct, the same attention as
+// sparse_wmma and the same output bits, without staging K and V in shared
+// memory. Packed codes go straight into the matrix registers, every wave does
+// its own softmax, and only a tile that holds exact rows takes the staged path.
+// Compact 3-bit (Format<true, 3>) and bf16 only.
+__device__ __forceinline__ uint32_t lane_value(uint32_t x, uint32_t sel) {
+  return __builtin_amdgcn_permlane16_var(x, x, sel, false, false);
+}
+__device__ __forceinline__ float lane_value(float x, uint32_t sel) {
+  return __uint_as_float(lane_value(__float_as_uint(x), sel));
+}
+// Four 3-bit codes, one per byte -> low and high bytes of their FP16 centroids.
+__device__ __forceinline__ void centroid_bytes(uint32_t c, uint32_t& lo,
+                                               uint32_t& hi) {
+  lo = __builtin_amdgcn_perm(0xF0F0A000u, 0x00A0F0F0u, c);
+  hi = __builtin_amdgcn_perm(0x3F3C3933u, 0xB3B9BCBFu, c);
+}
+// K dims 16 * wave + 8 * half .. + 7 of one slot, from its 2-bit and 1-bit
+// words.
+__device__ __forceinline__ H8 key_dims(uint32_t two, uint32_t one, int wave,
+                                       int half) {
+  uint32_t o[4];
+  const int s2 = 4 * half, s1 = (wave & 1) * 4 + 2 * half;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    uint32_t lo, hi;
+    centroid_bytes(((two >> (s2 + 2 * i)) & 0x03030303u) |
+                       (((one >> (s1 + i)) & 0x01010101u) << 2),
+                   lo, hi);
+    o[2 * i] = __builtin_amdgcn_perm(hi, lo, 0x05010400u);
+    o[2 * i + 1] = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
+  }
+  return *reinterpret_cast<H8*>(o);
+}
+
+template <int ROWS>
+struct alignas(16) DirectShared {
+  union {
+    alignas(16) _Float16 q[ROWS][LD + 8];
+    alignas(16) _Float16 k[16][LD + 8];
+    alignas(16) _Float16 v[LD][16];
+    float output[ROWS][LD];
+  } data;
+  // Two buffers: a wave can write the next tile's scores while another wave
+  // still reads this one's.
+  alignas(16) float part[2][4][ROWS][16];
+  float mx[ROWS], mass[ROWS];
+  int unsafe[4];
+};
+
+// ROWS: query heads per KV head, rounded up to 8 or 16.
+template <int ROWS, class F, class T>
+__global__ __launch_bounds__(128) void sparse_direct(
+    float* out, float* partial, Activation query, PagedCache cache,
+    const int32_t* table, int64_t table_stride, int columns, int requests,
+    int pages, const int32_t* mapping, const int32_t* indices,
+    int64_t index_stride, int topk, const uint32_t* sgn,
+    const int32_t* positions, Shadow recent, Shadow sinks, int heads,
+    float scale) {
+  static_assert(F::compact && F::vbits == 3 && F::D == 256);
+  __shared__ DirectShared<ROWS> s;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid / 32,
+            col = lane & 15, half = lane / 16;
+  const int q = blockIdx.x, kv = blockIdx.y, split = blockIdx.z,
+            splits = gridDim.z, group = heads / cache.heads;
+  const int req = mapping[q], width = (topk + splits - 1) / splits,
+            begin = split * width;
+  int end = min(topk, begin + width);
+  // As in sparse_wmma, the scalar launch that follows repairs marked rows.
+  auto mark = [&](int h) {
+    const int64_t row = int64_t(q) * heads + kv * group + h;
+    float* dst = splits == 1 ? out + row * LD
+                             : partial + (row * splits + split) * Partial;
+    if (lane == 0) dst[0] = __builtin_nanf("");
+  };
+  auto fallback = [&] {
+    for (int h = wave; h < group; h += 4) mark(h);
+  };
+  if (req < 0 || req >= requests || begin >= end) {
+    fallback();
+    return;
+  }
+  const int qpos = positions ? positions[q] : -1;
+  bool q_safe = true;
+  for (int h = wave; h < ROWS; h += 4) {
+    float x[F::VL] = {};
+    if (h < group) load<F, T>(x, query, q, kv * group + h, lane);
+#pragma unroll
+    for (int i = 0; i < F::VL; ++i) q_safe &= fabsf(x[i]) * fabsf(scale) <= 2.f;
+    signs<F>(x, sgn, lane);
+    transform<F, true>(x, lane);
+#pragma unroll
+    for (int i = 0; i < F::VL; ++i) {
+      q_safe &= fabsf(x[i]) * fabsf(scale) <= 2.f && fabsf(x[i]) <= 65504.f;
+      s.data.q[h][lane + 32 * i] = (_Float16)x[i];
+    }
+  }
+  const bool all_q_safe = __all(q_safe);
+  if (lane == 0) s.unsafe[wave] = !all_q_safe;
+  matrix_lds_barrier();
+  if (s.unsafe[0] | s.unsafe[1] | s.unsafe[2] | s.unsafe[3]) {
+    fallback();
+    return;
+  }
+  H8 qa[4];
+#pragma unroll
+  for (int d = 0; d < 4; ++d)
+    qa[d] = col < ROWS ? *reinterpret_cast<const H8*>(
+                             &s.data.q[col < ROWS ? col : 0]
+                                      [wave * 16 + 64 * d + half * 8])
+                       : H8{};
+
+  const int32_t* row = indices + int64_t(q) * index_stride;
+  const int32_t* pages_for_request = table + int64_t(req) * table_stride;
+  // Stop at the row's last filled pick. Holes before it stay masked below.
+  while (end > begin) {
+    const int at = end - 1 - lane;
+    const uint32_t filled =
+        uint32_t(__ballot(at >= begin && row[at >= begin ? at : begin] >= 0));
+    if (filled) {
+      end -= __builtin_ctz(filled);
+      break;
+    }
+    end -= 32;
+  }
+  F8 accum[4] = {};
+  float running_max = -INFINITY, running_mass = 0;
+  bool kv_safe = true;
+  // Byte selectors that gather this column's dims from the V words.
+  const uint32_t byte = col & 3, k4 = col >> 2;
+  const uint32_t sel2 = byte | ((byte + 4) << 8) | 0x0C0C0000u,
+                 sel1 = byte | (byte << 8) | ((byte + 4) << 16) |
+                        ((byte + 4) << 24);
+  const uint8_t* head_data = cache.data + kv * cache.head_stride;
+  int flip = 0;
+  for (int base = begin; base < end; base += 16) {
+    // One pick per lane; both halves of a wave hold the same 16.
+    const int pos = base + col < end ? row[base + col] : -1;
+    int page = -1, offset = 0;
+    if (pos >= 0) {
+      const int logical_page = uint32_t(pos) / uint32_t(cache.page_size);
+      offset = pos - logical_page * cache.page_size;
+      if (logical_page < columns) page = pages_for_request[logical_page];
+    }
+    const bool live = page >= 0 && page < pages;
+    const uint32_t live_mask = uint32_t(__ballot(live)) & 0xffffu;
+    if (!live_mask) continue;
+    const int64_t at =
+        live ? page * cache.page_stride + offset * cache.token_stride : 0;
+    bool exact = false;
+    if (live && qpos >= pos && (qpos - pos < 64 || pos < 4)) {
+      const int slot_id = page * cache.page_size + offset;
+      exact = (qpos - pos < 64 &&
+               recent.tags[slot_id & (recent.entries - 1)] == slot_id) ||
+              (pos < 4 && sinks.tags[slot_id & (sinks.entries - 1)] == slot_id);
+    }
+    const bool exact_tile = __any(exact);
+    // sparse_wmma's staging, for a tile that holds exact rows: they need the
+    // rotation, which works on whole rows.
+    auto stage = [&](bool values) {
+      matrix_lds_barrier();
+      for (int t = wave; t < 16; t += 4) {
+        const int p = base + t < end ? row[base + t] : -1;
+        int pg = -1, off = 0;
+        if (p >= 0) {
+          const int logical_page = uint32_t(p) / uint32_t(cache.page_size);
+          off = p - logical_page * cache.page_size;
+          if (logical_page < columns) pg = pages_for_request[logical_page];
+        }
+        float x[F::VL] = {};
+        if (pg >= 0 && pg < pages) {
+          const int slot_id = pg * cache.page_size + off;
+          const T* e = nullptr;
+          if (qpos >= p) {
+            const int r = slot_id & (recent.entries - 1),
+                      z = slot_id & (sinks.entries - 1);
+            if (qpos - p < 64 && recent.tags[r] == slot_id)
+              e = static_cast<const T*>(recent.data) +
+                  (int64_t(r) * cache.heads + kv) * (2 * LD);
+            else if (p < 4 && sinks.tags[z] == slot_id)
+              e = static_cast<const T*>(sinks.data) +
+                  (int64_t(z) * cache.heads + kv) * (2 * LD);
+          }
+          if (e) {
+#pragma unroll
+            for (int i = 0; i < F::VL; ++i)
+              x[i] = float(e[(values ? LD : 0) + lane + 32 * i]);
+            signs<F>(x, sgn, lane);
+            transform<F, true>(x, lane);
+          } else {
+            const uint8_t* slot = cache.at(pg, kv, off);
+#pragma unroll
+            for (int i = 0; i < F::VL; ++i)
+              x[i] = values ? vval<F>(slot, lane + 32 * i)
+                            : kval<F>(slot, lane + 32 * i);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < F::VL; ++i) {
+          kv_safe &= fabsf(x[i]) <= 65504.f;
+          if (values)
+            s.data.v[lane + 32 * i][t] = (_Float16)x[i];
+          else
+            s.data.k[t][lane + 32 * i] = (_Float16)x[i];
+        }
+      }
+      matrix_lds_barrier();
+    };
+    float sv = 1.f;
+    H8 kb[4];
+    if (exact_tile) {
+      stage(false);
+#pragma unroll
+      for (int d = 0; d < 4; ++d)
+        kb[d] = *reinterpret_cast<const H8*>(
+            &s.data.k[col][wave * 16 + 64 * d + half * 8]);
+    } else {
+      const uint8_t* slot = head_data + at;
+      const uint32_t* w = reinterpret_cast<const uint32_t*>(slot);
+      const __half* scales = reinterpret_cast<const __half*>(slot + F::SOff);
+      const float sk = live ? __half2float(scales[0]) : 0.f;
+      sv = live ? __half2float(scales[1]) : 0.f;
+      // The largest centroid is below 2, so this bounds every product.
+      kv_safe &= fabsf(sk) <= 33000.f && fabsf(sv) <= 33000.f;
+      uint32_t two[4], one[4];
+#pragma unroll
+      for (int d = 0; d < 4; ++d) {
+        two[d] = w[wave + 4 * d];
+        one[d] = w[16 + (wave + 4 * d) / 2];
+      }
+#pragma unroll
+      for (int d = 0; d < 4; ++d)
+        kb[d] = key_dims(two[d], one[d], wave, half) * (_Float16)sk;
+    }
+    F8 score = {};
+#pragma unroll
+    for (int d = 0; d < 4; ++d)
+      score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qa[d], kb[d],
+                                                               score);
+    if (half * 8 < ROWS) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        s.part[flip][wave][half * 8 + e][col] = score[e];
+    }
+    matrix_lds_barrier();
+    // Now one query head per lane with 8 picks each, the layout PV wants.
+    F8 x = {};
+    if (col < ROWS) {
+      const int h = col < ROWS ? col : 0;
+      x = *reinterpret_cast<const F8*>(&s.part[flip][0][h][half * 8]);
+#pragma unroll
+      for (int w = 1; w < 4; ++w)
+        x += *reinterpret_cast<const F8*>(&s.part[flip][w][h][half * 8]);
+    }
+    flip ^= 1;
+    float m = -INFINITY;
+    const uint32_t mine = live_mask >> (half * 8);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      x[e] = (mine >> e) & 1u ? x[e] * scale : -INFINITY;
+      m = fmaxf(m, x[e]);
+    }
+    m = fmaxf(m, sx(m, 16));
+    const float nm = fmaxf(running_max, m);
+    const float rs = running_mass > 0 ? __expf(running_max - nm) : 0.f;
+    H8 p;
+    // Sum in sparse_wmma's order (picks 8 apart, then 4, 2, 1), so the
+    // rounding is the same.
+    float sum[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float pe = (mine >> e) & 1u ? __expf(x[e] - nm) : 0.f;
+      p[e] = (_Float16)pe;
+      sum[e] = pe + sx(pe, 16);
+    }
+#pragma unroll
+    for (int d = 4; d; d >>= 1)
+#pragma unroll
+      for (int e = 0; e < d; ++e) sum[e] += sum[e + d];
+    running_max = nm;
+    running_mass = fmaf(running_mass, rs, sum[0]);
+    if (__any(col < group && rs != 1.f)) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const float r = lane_value(rs, half * 8 + e);
+#pragma unroll
+        for (int d = 0; d < 4; ++d) accum[d][e] *= r;
+      }
+    }
+    if (exact_tile) {
+      stage(true);
+#pragma unroll
+      for (int d = 0; d < 4; ++d)
+        accum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+            p,
+            *reinterpret_cast<const H8*>(
+                &s.data.v[wave * 64 + d * 16 + col][half * 8]),
+            accum[d]);
+      continue;
+    }
+    uint32_t vb[4][4];
+    H8 scale_v;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const uint32_t sel = half * 8 + e;
+      const uint32_t at_lo = lane_value(uint32_t(at), sel),
+                     at_hi = lane_value(uint32_t(uint64_t(at) >> 32), sel);
+      const uint32_t* w = reinterpret_cast<const uint32_t*>(
+          head_data + int64_t((uint64_t(at_hi) << 32) | at_lo) + F::VOff);
+      const uint32_t *w2 = w + wave * 4, *w1 = w + 16 + wave * 2;
+      const uint32_t two = __builtin_amdgcn_perm(w2[1], w2[0], sel2) |
+                           (__builtin_amdgcn_perm(w2[3], w2[2], sel2) << 16);
+      const uint32_t one = __builtin_amdgcn_perm(w1[1], w1[0], sel1);
+      uint32_t lo, hi;
+      centroid_bytes(((two >> (2 * k4)) & 0x03030303u) |
+                         ((((one >> k4) & 0x00010001u) |
+                           ((one >> (k4 + 4)) & 0x01000100u))
+                          << 2),
+                     lo, hi);
+      const uint32_t v01 = __builtin_amdgcn_perm(hi, lo, 0x05010400u),
+                     v23 = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
+      const int i = e / 2, shift = (e & 1) * 16;
+      if (!shift) vb[0][i] = vb[1][i] = vb[2][i] = vb[3][i] = 0;
+      vb[0][i] |= (v01 & 0xffffu) << shift;
+      vb[1][i] |= (v01 >> 16) << shift;
+      vb[2][i] |= (v23 & 0xffffu) << shift;
+      vb[3][i] |= (v23 >> 16) << shift;
+      scale_v[e] = (_Float16)lane_value(sv, sel);
+    }
+#pragma unroll
+    for (int d = 0; d < 4; ++d)
+      accum[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+          p, *reinterpret_cast<const H8*>(vb[d]) * scale_v, accum[d]);
+  }
+  const bool all_kv_safe = __all(kv_safe);
+  matrix_lds_barrier();
+  if (lane == 0) s.unsafe[wave] = !all_kv_safe;
+  if (wave == 0 && lane < ROWS) {
+    s.mx[lane] = running_max;
+    s.mass[lane] = running_mass;
+  }
+  if (half * 8 < ROWS) {
+#pragma unroll
+    for (int d = 0; d < 4; ++d)
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        s.data.output[half * 8 + e][wave * 64 + d * 16 + col] = accum[d][e];
+  }
+  matrix_lds_barrier();
+  if (s.unsafe[0] | s.unsafe[1] | s.unsafe[2] | s.unsafe[3]) {
+    fallback();
+    return;
+  }
+  for (int h = wave; h < group; h += 4) {
+    float v[F::VL];
+#pragma unroll
+    for (int i = 0; i < F::VL; ++i) v[i] = s.data.output[h][lane + 32 * i];
+    transform<F, true>(v, lane);
+    signs<F>(v, sgn, lane);
+    const float mass = s.mass[h];
+    const float inv = mass > 0 ? 1.f / mass : 0.f;
+    float largest = 0.f;
+    bool finite = __builtin_isfinite(mass);
+#pragma unroll
+    for (int i = 0; i < F::VL; ++i) {
+      finite &= __builtin_isfinite(v[i]);
+      largest = fmaxf(largest, fabsf(v[i] * inv));
+    }
+    if (!__all(finite) || (mass > 0 && maximum(largest) < 1.e-4f)) {
+      mark(h);
+      continue;
+    }
+    const int64_t output_row = int64_t(q) * heads + kv * group + h;
+    float* dst = splits == 1
+                     ? out + output_row * LD
+                     : partial + (output_row * splits + split) * Partial;
+#pragma unroll
+    for (int i = 0; i < F::VL; ++i)
+      dst[lane + 32 * i] = v[i] * (splits == 1 ? inv : 1.f);
+    if (splits > 1 && lane == 0) {
+      dst[LD] = s.mx[h];
+      dst[LD + 1] = mass;
+    }
+  }
+}
 }  // namespace
 
 int octave_rdna4::geometry::launch_window_store(
@@ -1296,17 +1683,36 @@ int octave_rdna4::geometry::launch_decode_sparse(
     int64_t index_stride, int topk, const uint32_t* sgn,
     const int32_t* positions, Shadow recent, Shadow sinks, int tokens,
     int heads, int splits, float scale, int dtype, int format,
-    hipStream_t stream) {
+    hipStream_t stream, bool direct) {
   if (tokens == 0) return hipSuccess;
   const int group = heads / cache.heads;
   const bool use_wmma = group >= 8 && group <= 16;
   int rc = dispatch(dtype, format, [&](auto t, auto f) {
-    if (use_wmma)
-      sparse_wmma<decltype(f), decltype(t)>
-          <<<dim3(tokens, cache.heads, splits), 128, 0, stream>>>(
+    using F = decltype(f);
+    using T = decltype(t);
+    const dim3 grid(tokens, cache.heads, splits);
+    bool launched = false;
+    if constexpr (F::compact && F::vbits == 3 &&
+                  std::is_same_v<T, hip_bfloat16>) {
+      if (use_wmma && direct) {
+        launched = true;
+        if (group == 8)
+          sparse_direct<8, F, T><<<grid, 128, 0, stream>>>(
               out, partial, q, cache, table, table_stride, columns, requests,
               pages, mapping, indices, index_stride, topk, sgn, positions,
               recent, sinks, heads, scale);
+        else
+          sparse_direct<16, F, T><<<grid, 128, 0, stream>>>(
+              out, partial, q, cache, table, table_stride, columns, requests,
+              pages, mapping, indices, index_stride, topk, sgn, positions,
+              recent, sinks, heads, scale);
+      }
+    }
+    if (use_wmma && !launched)
+      sparse_wmma<F, T><<<grid, 128, 0, stream>>>(
+          out, partial, q, cache, table, table_stride, columns, requests, pages,
+          mapping, indices, index_stride, topk, sgn, positions, recent, sinks,
+          heads, scale);
     sparse<decltype(f), decltype(t)>
         <<<dim3(tokens, heads, splits), 32, 0, stream>>>(
             out, partial, q, cache, table, table_stride, columns, requests,

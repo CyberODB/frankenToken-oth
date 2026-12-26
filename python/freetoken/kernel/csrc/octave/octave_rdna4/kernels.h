@@ -120,7 +120,7 @@ int launch_decode_sparse(float* out, float* partial, Activation q,
                          const uint32_t* signs, const int32_t* positions,
                          Shadow recent, Shadow sinks, int tokens, int heads,
                          int splits, float scale, int dtype, int format,
-                         hipStream_t stream);
+                         hipStream_t stream, bool direct);
 
 }  // namespace geometry
 }  // namespace octave_rdna4

@@ -254,7 +254,7 @@ void decode_sparse(TensorView out, TensorView query, TensorView cache, TensorVie
                    TensorView signs, double scale, int64_t splits, int64_t fmt,
                    Optional<TensorView> positions, Optional<TensorView> wtab,
                    Optional<TensorView> wtags, Optional<TensorView> stab,
-                   Optional<TensorView> stags) {
+                   Optional<TensorView> stags, bool direct) {
   const auto x = attention_inputs(out, query, cache, table, scratch, signs, splits, fmt, 1024);
   const auto* selected = int_rows(indices, x.device, "sparse index table");
   OCT_CHECK(indices.size(0) == x.tokens, "expected one sparse index row per query");
@@ -275,7 +275,7 @@ void decode_sparse(TensorView out, TensorView query, TensorView cache, TensorVie
       static_cast<int>(cache.size(0)), i32_vec(q_to_req, x.tokens, x.device), selected,
       indices.stride(0), static_cast<int>(indices.size(1)), x.signs, position_data, recent, sinks,
       x.tokens, x.heads, static_cast<int>(splits), static_cast<float>(scale), x.bf16,
-      static_cast<int>(fmt), stream_of(x.device)));
+      static_cast<int>(fmt), stream_of(x.device), direct));
 }
 
 }  // namespace

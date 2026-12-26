@@ -306,6 +306,60 @@ def test_window_store_and_exact_sparse():
     assert err < 3e-2
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # fp16 has no direct kernel: it must fall back
+@pytest.mark.parametrize("group", [8, 16])
+@pytest.mark.parametrize("splits", [1, 4])
+def test_direct_sparse_gives_the_same_bits(dtype, group, splits):
+    """FreeToken's direct kernel against vLLM's, over holes, bad rows, exact rows and values the matrix path refuses."""
+    g = _gen(8)
+    ctx = [900, 300]
+    view, table, raw_k, raw_v = _fill(24, "freetoken", ctx, g, dtype)
+    entries = 2048
+    wtab = torch.zeros(entries, HKV, 2 * D, dtype=dtype, device=DEV)
+    stab = torch.zeros_like(wtab)
+    wtags = torch.full((entries,), -1, dtype=torch.int32, device=DEV)
+    stags = wtags.clone()
+    locks = torch.zeros(entries, dtype=torch.int32, device=DEV)
+    for r, n in enumerate(ctx):
+        pos = torch.arange(n, dtype=torch.int32, device=DEV)
+        slot = table[r, pos.long() // PAGE].long() * PAGE + pos.long() % PAGE
+        octave.window_store(raw_k[slot], raw_v[slot], slot, pos, wtab, wtags, locks, stab, stags, locks.clone())
+    wtags[::5] = -1  # rows the table lost: read from the packed cache instead
+    table[0, 3] = -1
+    q_to_req, qpos, indices = _sparse_inputs(g, ctx, rows_per_req=30, topk=257)
+    q_to_req[4], q_to_req[9] = -1, 7  # no such request
+    indices[11], indices[12, 40:] = -1, -1  # nothing picked, and an early end
+    q = _rand((q_to_req.numel(), HQ, D), g, dtype)
+    q[::6] *= 60  # too large for FP16 tiles: goes to the scalar repair
+    if group == 16:
+        view, wtab, stab = view[:, :1], wtab[:, :1].contiguous(), stab[:, :1].contiguous()
+    got = []
+    for direct in (False, True):
+        out = torch.full((q.shape[0], HQ, D), 7.0, dtype=torch.float32, device=DEV)
+        octave.decode_sparse(out, q, view, table, q_to_req, indices, _scratch(q.shape[0], splits), octave.sign_words(DEV), SCALE, splits, CODE,
+                             qpos, wtab, wtags, stab, stags, direct=direct)
+        torch.cuda.synchronize()
+        got.append(out)
+    assert float(got[0].abs().max()) > 0
+    assert torch.equal(got[0].view(torch.int32), got[1].view(torch.int32))
+
+
+def test_direct_sparse_is_on_unless_turned_off(monkeypatch, tmp_path):
+    off = tmp_path / "octave_direct.off"
+    monkeypatch.setattr(octave, "SPARSE_DIRECT_OFF_FILE", off)
+    # value, on without the off file, on with it
+    for value, without, with_file in ((None, True, True), ("1", True, True), ("0", False, False), ("file", True, False)):
+        monkeypatch.delenv(octave.SPARSE_DIRECT_ENV, raising=False)
+        if value is not None:
+            monkeypatch.setenv(octave.SPARSE_DIRECT_ENV, value)
+        octave._sparse_direct_mode.cache_clear()
+        assert octave.sparse_direct_enabled() is without
+        off.touch()
+        assert octave.sparse_direct_enabled() is with_file
+        off.unlink()
+    octave._sparse_direct_mode.cache_clear()
+
+
 def test_graph_capture_store_and_sparse():
     """Store + decode_sparse captured in a graph and replayed on new inputs match eager runs."""
     g = _gen(7)
