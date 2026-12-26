@@ -997,6 +997,35 @@ def test_dflash_tap_follows_the_model_the_gguf_vocabulary_names(tmp_path, monkey
     assert parse_gguf_config(cached_load_hf_config(path)).qwen4_args.dflash_tap_via_attn_mix is tap
 
 
+@pytest.mark.parametrize("pre, video_id", [("qwen4", 3), ("qwen35", None)], ids=["qwen4", "qwen3.8"])
+def test_the_video_token_of_a_gguf_reaches_the_ple_config(tmp_path, monkeypatch, pre, video_id):
+    """The id comes from the text file's vocabulary, with an mmproj and only for Qwen4; Qwen3.8-Flash-Next stays image only."""
+    from dataclasses import replace
+
+    import freetoken.models.qwen3_vl.gguf as vl_gguf
+    from freetoken.models.gguf.mmproj import Mmproj
+    from freetoken.models.qwen4_exp.gguf import parse_gguf_config
+    from freetoken.utils import cached_load_hf_config
+
+    kv = {**_g_metadata(nextn=False), "tokenizer.ggml.pre": pre}
+    path = _g_write(tmp_path / "m.gguf", kv, _g_layout(_g_trunk(seed=17), merged=True, mix="bf16"))
+    shim = cached_load_hf_config(path)
+    arch = shim.metadata["general.architecture"]
+    width = int(shim.metadata[f"{arch}.embedding_length"])
+    text_md = {**shim.metadata, "tokenizer.ggml.tokens": ["a", "b", "<|image_pad|>", "<|video_pad|>"], f"{arch}.rope.dimension_sections": [11, 11, 10, 0]}
+    clip = {
+        "projection_dim": width, "embedding_length": 32, "block_count": 1, "attention.head_count": 4, "feed_forward_length": 64,
+        "patch_size": 16, "spatial_merge_size": 2, "image_mean": [0.5] * 3, "image_std": [0.5] * 3,
+    }  # fmt: skip
+    ne = {"v.patch_embd.weight": (16, 16, 3, 32), "v.patch_embd.weight.1": (16, 16, 3, 32), "v.position_embd.weight": (32, 16)}
+    monkeypatch.setattr(vl_gguf, "load_gguf_metadata", lambda p: {f"clip.vision.{k}": v for k, v in clip.items()})
+    monkeypatch.setattr(vl_gguf, "gguf_tensor_index", lambda p: {name: SimpleNamespace(ne=dims) for name, dims in ne.items()})
+    fields, _ = vl_gguf.gguf_mm_config(text_md, Mmproj("mmproj.gguf", "--mmproj", "qwen3vl_merger", "BF16"), 4)
+    args = parse_gguf_config(replace(shim, hf_fields=fields)).qwen4_args
+    assert (args.image_token_id, args.video_token_id) == (2, video_id)
+    assert ("video_preprocessor_config" in fields) == (video_id is not None)
+
+
 # words that are one vocabulary token (where ignore_merges shows), CJK, decomposed accents, digit runs, whitespace runs
 QWEN4_TOKENIZER_TEXTS = [
     "HelloWorld camelCase XMLHTTPRequest don't we're I'LL internationalization",

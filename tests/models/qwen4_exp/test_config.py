@@ -177,6 +177,15 @@ def test_vision_turns_on_mrope_and_the_tower():
     assert config.rotary_config.mrope_layout == "interleaved" and config.rotary_config.rotary_dim == 64
     assert config.vision_config.out_hidden_size == 2560 and config.vision_config.deepstack_visual_indexes == ()
     assert config.qwen4_args.image_token_id == 248056
+    assert config.qwen4_args.video_token_id is None
+
+
+def test_the_video_token_reaches_the_ple_config():
+    # without it the PLE hashes video rows as images and nothing fails
+    hf = _hf_config()
+    hf.vision_config, hf.video_token_id = _vision_config(), 248057
+    args = parse_config(hf).qwen4_args
+    assert (args.image_token_id, args.video_token_id) == (248056, 248057)
 
 
 def test_text_only_keeps_the_1d_rope():

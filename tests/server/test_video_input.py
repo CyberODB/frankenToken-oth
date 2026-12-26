@@ -155,6 +155,24 @@ def test_a_text_request_carries_no_videos(monkeypatch):
     assert sent[0].videos is None and sent[0].images is None
 
 
+def test_token_counting_fetches_and_expands_videos(monkeypatch):
+    # the count must come from the same tokenizer call as a real request, video bytes included
+    import torch
+
+    _patch_fetch(monkeypatch)
+    seen = []
+
+    def tokenize(msgs):
+        seen.extend(msgs)
+        return [SimpleNamespace(input_ids=torch.zeros(41))]
+
+    state = _state([])
+    state.frontend_tokenizer = lambda: SimpleNamespace(tokenize=tokenize)
+    parts = [{"type": "video", "freetoken_ref": {"kind": "url", "data": "clip"}}, {"type": "text", "text": "?"}]
+    assert asyncio.run(generation.count_prompt_tokens([{"role": "user", "content": parts}], None, {}, state)) == 41
+    assert (seen[0].videos, seen[0].images) == ([b"clip"], None)
+
+
 def test_videos_survive_the_wire():
     from freetoken.message import BaseTokenizerMsg, TokenizeMsg
 
