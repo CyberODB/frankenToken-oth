@@ -59,6 +59,10 @@ def _env_int(name: str) -> int:
         return 0
 
 
+# Cuts per request: after this many forced cuts the thinking runs as-is.
+MAX_THINK_CUTS = _env_int("FREETOKEN_THINK_MAX_CUTS") or 2
+
+
 @dataclass
 class ThinkBudget:
     max_tokens: int = 0       # 0 = no token limit
