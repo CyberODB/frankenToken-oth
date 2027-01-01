@@ -127,6 +127,7 @@ struct CpuMoeExecutor {
   static constexpr auto kSpinWindow = std::chrono::milliseconds(50);
   std::atomic<bool> spin_wait{false};
   bool coord_pinned = false;
+  std::atomic<bool> coord_spin{false};  // ROCm Windows fork: let an unpinned coordinator spin in sync() too
 
   // Work split of the current task.
   alignas(64) std::atomic<int64_t> p1_next{0};
@@ -460,7 +461,7 @@ struct CpuMoeExecutor {
     task_cv.notify_all();
   }
 
-  // Only a coordinator on its own core may spin: host-func callbacks and eager calls share cores with the workers.
+  // Only the coordinator may spin, on its own core or with coord_spin: host-func callbacks and eager calls share cores with the workers.
   void sync(bool spin = false) {
     const uint64_t target = submitted.load(std::memory_order_acquire);
     if (spin) {
@@ -550,7 +551,7 @@ struct CpuMoeExecutor {
         const MoeTask t = from_word(word);
         if (has_routes(t)) {
           submit(t);
-          sync(coord_pinned && spin_wait.load(std::memory_order_relaxed));
+          sync((coord_pinned || coord_spin.load(std::memory_order_relaxed)) && spin_wait.load(std::memory_order_relaxed));
         } else {
           // What the pool would write for a task without routes, minus its fork and join.
           std::memset(io_y, 0, sizeof(bf16_t) * t.num_tokens * params.H);
@@ -640,7 +641,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("set_spin_wait",
            [](CpuMoeExecutor& e, bool v) { e.spin_wait.store(v, std::memory_order_relaxed); },
            py::arg("enabled"))
-      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
+      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); })
+      .def("set_coord_spin",
+           [](CpuMoeExecutor& e, bool v) { e.coord_spin.store(v, std::memory_order_relaxed); },
+           py::arg("enabled"));
   freetoken::cpu_moe::bind_locked_fetch(m);
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));

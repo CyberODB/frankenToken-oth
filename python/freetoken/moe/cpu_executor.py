@@ -53,6 +53,9 @@ _FLAG_SYNC = os.getenv("FREETOKEN_CPU_MOE_FLAG_SYNC", "1") != "0"
 _KERNEL_WAIT = os.getenv("FREETOKEN_CPU_MOE_KERNEL_WAIT", "1") != "0"
 # Pool threads spin up to 50 ms before they park. FREETOKEN_CPU_MOE_SPIN=0 opts out.
 _SPIN_WAIT = os.getenv("FREETOKEN_CPU_MOE_SPIN", "1") != "0"
+# ROCm Windows fork: Windows pins no threads, so there the coordinator sleeps while the pool works a layer.
+# FREETOKEN_CPU_MOE_COORD_SPIN=1 lets it spin like the pool, unpinned. Off until a timed GPU run shows a gain.
+_COORD_SPIN = os.getenv("FREETOKEN_CPU_MOE_COORD_SPIN", "0") != "0"
 # ds_fp4 runs its input FP8 round-trip on the GPU when it can; tests turn this off to compare against the CPU round-trip.
 _DSFP4_GPU_PREQUANT = True
 
@@ -439,6 +442,14 @@ class CpuMoeExecutor:
         self.isa = self._ext.isa_name()
         self.spin_wait = _spin_wait_ok(core_ids, coord_core)
         self._ext.set_spin_wait(self.spin_wait)
+        self.coord_spin = _COORD_SPIN and self.spin_wait and coord_core >= 0
+        if self.coord_spin:  # only then, so an extension built before the switch still loads with it off
+            if not hasattr(self._ext, "set_coord_spin"):
+                raise RuntimeError(
+                    "FREETOKEN_CPU_MOE_COORD_SPIN=1 needs a newer compiled _cpu_moe extension; "
+                    "rebuild it with `python setup.py build_ext --inplace`, or unset the variable."
+                )
+            self._ext.set_coord_spin(True)
 
         spare = quota_cpus(len(physical_core_cpus())) - nthreads - (1 if coord_core >= 0 else 0) - 1
         clamp = max(1, min(torch.get_num_threads(), spare))
@@ -509,7 +520,7 @@ class CpuMoeExecutor:
             f"fmt={fmt_label} "
             f"H={self.H} I={self.I} experts={self.num_experts} layers={self.num_layers} "
             f"top_k={self.top_k} act={activation} max_tokens={self.max_tokens} "
-            f"spin_wait={self.spin_wait} "
+            f"spin_wait={self.spin_wait} coord_spin={self.coord_spin} "
             f"handshake={'kernel-spin' if self._kernel_wait else 'kernel' if self._kernel_io else 'event-memop' if self._flag_sync and torch.version.hip is not None else 'memop' if self._flag_sync else 'host-func'}"
         )
 
