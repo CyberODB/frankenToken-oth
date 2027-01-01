@@ -4,6 +4,7 @@ import collections
 import contextlib
 import errno
 import gc
+import itertools
 import math
 import os
 import time
@@ -602,6 +603,8 @@ class Engine:
         _adjust_config(config)
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
+        # two: overlap scheduling launches the next prefill before the previous one is drained
+        self.prefill_started_events = itertools.cycle([torch.cuda.Event(enable_timing=True) for _ in range(2)])
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.config = config  # retained for runtime cache rebuild (rebuild_runtime_cache)
@@ -618,6 +621,8 @@ class Engine:
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
+        # before the placement's meta-device build, whose attention layers make their rotary tables
+        set_rope_device(self.device)
         # the routed experts split across the TP ranks, their input all-reduced by attention
         self.split_experts = (
             self._place_experts(config)
@@ -626,7 +631,6 @@ class Engine:
         )
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
@@ -1642,6 +1646,9 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        if batch.is_prefill:
+            batch.prefill_started = next(self.prefill_started_events)
+            batch.prefill_started.record(self.stream)
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
         spec_prefill = self.spec is not None and batch.is_prefill
@@ -1659,7 +1666,7 @@ class Engine:
             stamps.attach_moe(self.moe_offload_cache)
             stamps.after_sample()
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
-        copy_done_event = torch.cuda.Event()
+        copy_done_event = torch.cuda.Event(enable_timing=batch.is_prefill)
         copy_done_event.record(self.stream)
         if spec_prefill:
             # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it

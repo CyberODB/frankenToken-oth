@@ -145,6 +145,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.flint", "FlintForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
         unquantized_modules=("*.mlp.gate",),
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp lfm2 / lfm2moe GGUF (Liquid AI LFM2): short-conv and GQA layers, GGUF only
     "Lfm2GGUFForCausalLM": ModelSpec(
@@ -171,6 +172,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.llama",
         "LlamaForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     # llama.cpp llama GGUF (Llama, Mistral): the llama model classes with every tensor in its packed ggml type
     "LlamaGGUFForCausalLM": ModelSpec(
@@ -184,17 +186,20 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.qwen2",
         "Qwen2ForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     "Qwen3ForCausalLM": ModelSpec(
         "freetoken.models.qwen3",
         "Qwen3ForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     "Qwen3MoeForCausalLM": ModelSpec(
         "freetoken.models.qwen3_moe",
         "Qwen3MoeForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
         unquantized_modules=_QWEN3_MOE_UNQUANTIZED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     # llama.cpp qwen2 / qwen3 / qwen3moe GGUF: the same model classes with every tensor in its packed ggml type
     "Qwen2GGUFForCausalLM": ModelSpec(
@@ -226,6 +231,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_QWEN_VL_PROCESSOR,
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     "Qwen3VLMoeForConditionalGeneration": ModelSpec(
         "freetoken.models.qwen3_vl",
@@ -234,6 +240,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_QWEN_VL_PROCESSOR,
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_DENSE_PACKED + _STACKED_EXPERTS_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     # llama.cpp qwen3vl / qwen3vlmoe GGUF: the same model classes with every tensor in
     # its packed ggml type; a qwen3vl_merger mmproj adds the tower with its DeepStack mergers
@@ -457,6 +464,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_DENSE_PACKED,
         mm_processor=_MUSE_GLIMMER_PROCESSOR,
         encoders=_MUSE_GLIMMER_ENCODERS,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     # llama.cpp muse-glimmer GGUF: the same model classes with every tensor in its packed ggml type; a muse-glimmer mmproj adds the vision tower (images only)
     "MuseGlimmerGGUFForCausalLM": ModelSpec(
@@ -472,10 +480,12 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.mistral",
         "MistralForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     "Mistral3ForConditionalGeneration": ModelSpec(
         "freetoken.models.mistral",
         "MistralForCausalLM",
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     "Gemma4ForConditionalGeneration": ModelSpec(
         "freetoken.models.gemma4",
@@ -486,6 +496,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_GEMMA4_PROCESSOR,
         encoders=_GEMMA4_ENCODERS,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     "Gemma4ForCausalLM": ModelSpec(
         "freetoken.models.gemma4",
@@ -493,6 +504,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_segments=_GEMMA4_SEGMENTS,
         packed_modules_mapping=_GEMMA4_PACKED,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # the gemma-4-12B "Unified" release (model_type gemma4_unified): the gemma4 decoder with a dense feed-forward and a linear vision embedder in place of the ViT tower; audio is not wired
     "Gemma4UnifiedForConditionalGeneration": ModelSpec(
@@ -504,6 +516,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_GEMMA4_UNIFIED_PROCESSOR,
         encoders=_GEMMA4_ENCODERS,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     "Gemma4UnifiedForCausalLM": ModelSpec(
         "freetoken.models.gemma4",
@@ -511,6 +524,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_segments=_GEMMA4_SEGMENTS,
         packed_modules_mapping=_GEMMA4_PACKED,
         spec_drafts=_GEMMA4_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp gemma4 GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Gemma4GGUFForCausalLM": ModelSpec(
@@ -540,6 +554,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.gpt_oss",
         "GptOssForCausalLM",
         packed_modules_mapping=_DENSE_PACKED,
+        validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     # llama.cpp gpt-oss GGUF (gpt-oss-20b / 120b): the same model classes with every
     # tensor in its packed ggml type
@@ -554,6 +569,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.glm4_moe",
         "Glm4MoeForCausalLM",
         packed_modules_mapping=_EXPERTS_PACKED,
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp glm4moe GGUF (GLM-4.5, 4.5-Air, 4.6, 4.7): the same model classes with every tensor in its packed ggml type
     "Glm4MoeGGUFForCausalLM": ModelSpec(
@@ -656,10 +672,13 @@ def validate_parallel(
 ) -> bool:
     """Run the family's parallel validator for ``tp``; returns True when the family uses ShardSpec + split experts."""
     spec = get_model_spec(model_config.architectures[0])
-    if spec.validate_parallel is None:
-        return False
-    _load_attr(spec.module, spec.validate_parallel)(tp, model_config, model_path)
-    return True
+    if spec.validate_parallel is not None:
+        module, _, name = spec.validate_parallel.rpartition(":")
+        _load_attr(module or spec.module, name)(tp, model_config, model_path)
+        return True
+    if tp.size > 1 and spec.parse_config == "parse_gguf_config":
+        raise ValueError("GGUF checkpoints serve --tp 1 only: their ggml tensors are not split across GPUs")
+    return False
 
 
 def get_model_class(model_architecture: str, model_config: ModelConfig):
