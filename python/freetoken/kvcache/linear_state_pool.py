@@ -274,13 +274,11 @@ class LinearStatePool:
     def host_bytes_per_slot(self) -> int:
         if self.host_conv_states is None:
             return 0
-        per = self.host_conv_states[0].numel() * self.host_conv_states.element_size()
-        per += self.host_recurrent_states[0].numel() * self.host_recurrent_states.element_size()
+        # Tensors are [layers, slots, ...]: one slot is [:, 0] across all layers, not [0] (one layer, all slots).
+        tensors = [self.host_conv_states, self.host_recurrent_states, *self.host_slot_states.values()]
         if self.host_recurrent_scale is not None:
-            per += self.host_recurrent_scale[0].numel() * self.host_recurrent_scale.element_size()
-        for t in self.host_slot_states.values():
-            per += t[0].numel() * t.element_size()
-        return per
+            tensors.append(self.host_recurrent_scale)
+        return sum(t[:, 0].numel() * t.element_size() for t in tensors)
 
     def alloc_host(self, n: int = 1) -> list[int]:
         if n > len(self._free_host_slots):
