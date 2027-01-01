@@ -597,6 +597,7 @@ class OffloadMoELayer(MoELayer):
         _debug_sync_prefill("prefill_after_materialize", self.layer_id)
         if expert_stream.prefill_routed_enabled():
             cache.prefill_routes = topk_ids
+            cache.prefill_next = cache.next_prefill_layer(step)
         cache.copy_missing()
         _debug_sync_prefill("prefill_after_copy_missing", self.layer_id)
         out = self._expert_gemm(

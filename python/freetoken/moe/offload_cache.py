@@ -383,6 +383,7 @@ class OffloadMoeCache:
         self.prefill_total_rows = 0
         # FREETOKEN_EXPERT_PREFILL_ROUTED: the routing ids of the layer materialize_layer just staged, for copy_missing to use once; None copies the whole layer
         self.prefill_routes: torch.Tensor | None = None
+        self.prefill_next: int | None = None  # the MoE layer after this one, for expert_stream's read-ahead
         self.routed_prefill: dict[int, list[int]] = {}  # chunk size bucket -> [layer copies, experts picked, experts from the host]
         self._slice_pools()
 
