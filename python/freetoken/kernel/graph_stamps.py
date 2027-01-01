@@ -13,6 +13,8 @@ spent outside the graph (input copies, scheduler, token readback), or idle. Gaps
 from __future__ import annotations
 
 import os
+import time
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Callable, Dict, List, Tuple
 
@@ -25,7 +27,7 @@ from .utils import load_jit
 logger = init_logger(__name__)
 
 ENV = "FREETOKEN_GRAPH_STAMPS"
-MAX_SLOTS = 1024
+MAX_SLOTS = 2048
 MAX_GAP_MS = 200
 
 
@@ -85,6 +87,10 @@ class GraphStamps:
         if torch.cuda.is_current_stream_capturing():
             self._launch(self._slot(phase, layer))
 
+    def mark(self, phase: str) -> None:
+        """Like ``stamp`` for a spot between two graphs; the caller skips it when the step replays no graph."""
+        self._launch(self._slot(phase, -1))
+
     def attach_moe(self, cache) -> None:
         """Route-count source for the "routes per step" line (hybrid offload cache only); idempotent.
         Called from both the plain and the speculative decode paths (2026-11-23: the spec path never set it)."""
@@ -125,6 +131,7 @@ class GraphStamps:
                 + " ".join(f"{l}:{pre[l] * 1000:.0f}" for l in sorted(pre))
             )
         self._report_counters(n)
+        _report_laps(n)
 
     def _report_counters(self, n: int) -> None:
         if self.counter_fn is None:
@@ -170,10 +177,55 @@ def get() -> GraphStamps | None:
     return _stamps
 
 
+_scope = ""  # prefix of every phase stamped inside ``scope``
+
+
 def stamp(phase: str, layer: int = -1) -> None:
     s = get() if EVERY > 0 else None
     if s is not None:
-        s.stamp(phase, layer)
+        s.stamp(_scope + phase, layer)
+
+
+@contextmanager
+def scope(prefix: str):
+    """Name the stamps inside with ``prefix``: a draft model's layer ids repeat the target's. Time before the block and
+    whatever its last stamp leaves over get their own phases."""
+    global _scope
+    if EVERY <= 0:
+        yield
+        return
+    outer, _scope = _scope, prefix
+    try:
+        stamp("gap before")
+        yield
+        stamp("rest")
+    finally:
+        _scope = outer
+
+
+# The engine thread's own time over the same steps: ``lap(name)`` gives the time since the previous lap to ``name``.
+# It never waits for the GPU, so a lap around a launch is the launch call, not the work it starts.
+_laps: Dict[str, float] = {}
+_lap_at: float | None = None
+
+
+def lap(name: str) -> None:
+    global _lap_at
+    if EVERY <= 0:
+        return
+    now = time.perf_counter()
+    if _lap_at is not None and (ms := (now - _lap_at) * 1000) <= MAX_GAP_MS:
+        _laps[name] = _laps.get(name, 0.0) + ms
+    _lap_at = now
+
+
+def _report_laps(n: int) -> None:
+    global _lap_at
+    if _laps:
+        parts = ", ".join(f"{k} {v / n:.3f}" for k, v in _laps.items())
+        logger.info(f"[graph-stamps] cpu {n} steps: {sum(_laps.values()) / n:.2f} ms/step = {parts}")
+    _laps.clear()
+    _lap_at = None  # the report itself is no part of a step
 
 
 # FREETOKEN_GRAPH_STAMPS_FINE=1 adds stamps inside the layer (norms, GDN steps, router, shared expert).

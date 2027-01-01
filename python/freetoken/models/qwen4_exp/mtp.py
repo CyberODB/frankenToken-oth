@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Iterator
 import torch
 
 from freetoken.core import get_global_ctx
+from freetoken.kernel.graph_stamps import fine as _fine, scope as _stamp_scope
 from freetoken.layers import GemmaPlusOneRMSNorm, LinearReplicated, OPList
 from freetoken.layers.base import BaseOP
 from freetoken.layers.quantization import finalize_quant
@@ -228,12 +229,14 @@ class Qwen4ExpMTPDraft(BaseOP):
     def forward_hidden(self, embeds: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
         """``R_out`` of each row from the embedding of its token and the residual streams of the position before it."""
         rows, hidden = embeds.shape
-        e = self.fc_embedding.forward(self.pre_fc_norm_embedding.forward(embeds))
-        h = self.pre_fc_norm_hidden.forward(prev_hidden)
-        r = self.fc_hidden.forward(h.view(rows * self.hc_count, hidden)).view(rows, self.hc_count, hidden)
-        r += e.unsqueeze(1)
-        layer = self.layers.op_list[0]
-        return layer.combine(*layer.forward(r.view(rows, -1), get_global_ctx().batch))
+        with _stamp_scope("draft: "):
+            e = self.fc_embedding.forward(self.pre_fc_norm_embedding.forward(embeds))
+            h = self.pre_fc_norm_hidden.forward(prev_hidden)
+            r = self.fc_hidden.forward(h.view(rows * self.hc_count, hidden)).view(rows, self.hc_count, hidden)
+            r += e.unsqueeze(1)
+            _fine("input projections")
+            layer = self.layers.op_list[0]
+            return layer.combine(*layer.forward(r.view(rows, -1), get_global_ctx().batch))
 
     def head_input(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.hyper_connection_mixer.mix(hidden)[1]

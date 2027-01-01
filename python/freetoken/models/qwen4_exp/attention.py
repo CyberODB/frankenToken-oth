@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 from freetoken.core import get_global_ctx
 from freetoken.distributed import get_parallel
+from freetoken.kernel.graph_stamps import fine as _fine
 from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearOProj, LinearReplicated
 from freetoken.utils import aux_stream, maybe_run_parallel, nvtx_annotate
 
@@ -180,9 +181,12 @@ class Qwen4ExpAttention(BaseOP):
         attn = QSAAttentionInputs(
             qkv, self.num_q, self.num_kv, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps
         )
+        _fine("QSA projections", self.layer_id)
         q, gate = backend.qsa_prepare(attn, index, self.layer_id, batch)
+        _fine("QSA prepare", self.layer_id)
         indices = backend.qsa_select(self.layer_id, batch)
         o = backend.qsa_attend(q, indices, self.layer_id, batch)
+        _fine("QSA attend", self.layer_id)
         gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 

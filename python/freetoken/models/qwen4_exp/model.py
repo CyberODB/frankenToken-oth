@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, List, Tuple
 import torch
 from freetoken.core import get_global_ctx
 from freetoken.distributed import get_parallel
+from freetoken.kernel.graph_stamps import fine as _fine
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel
 from freetoken.utils import nvtx_annotate
@@ -91,21 +92,30 @@ class Qwen4ExpDecoderLayer(BaseOP):
 
         ``features`` takes this layer's attention mix as the tap of the layer before.
         """
+        lid = self._layer_id
         if self.ple is not None:
-            if pending is not None:
-                hidden = self.attn_hyper_connection.combine(hidden, *pending)
-                pending = None
-            hidden = hidden + self.ple.forward(hidden, batch)
-        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+            with prefill_profiler.section("ple"):
+                if pending is not None:
+                    hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                    pending = None
+                hidden = hidden + self.ple.forward(hidden, batch)
+            _fine("PLE (with the MoE combine before it)", lid)
+        with prefill_profiler.section("hc"):
+            hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+        _fine("HC mix before attn/GDN", lid)
         if features is not None:
             features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             with prefill_profiler.section("linear_attn"):
                 block_output = self.linear_attn.forward(block_input)
+            _fine("GDN rest", lid)
         else:
             with prefill_profiler.section("full_attn"):
                 block_output = self.self_attn.forward(block_input, batch)
-        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+            _fine("QSA gate + o_proj", lid)
+        with prefill_profiler.section("hc"):
+            hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+        _fine("HC mix before MoE", lid)
         with prefill_profiler.section("moe"):
             output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
         return hidden, (output, inject)

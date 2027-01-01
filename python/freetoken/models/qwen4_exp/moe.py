@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.distributed import get_parallel
+from freetoken.kernel.graph_stamps import fine as _fine
 from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add, shared_gate_sigmoid
 from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE
 from freetoken.moe.fused import fused_topk
@@ -36,20 +37,28 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         hidden_dim = hidden_states.shape[-1]
         x = hidden_states.view(-1, hidden_dim)
 
+        lid = self._stamp_lid
+        parallel = if_runs_in_parallel(self._aux_stream)  # stamps on two streams would time each other
+
         def shared():
-            return self.shared_expert.forward(x, reduce=False), shared_gate_sigmoid(x, self.shared_expert_gate.weight.view(-1))
+            out = self.shared_expert.forward(x, reduce=False), shared_gate_sigmoid(x, self.shared_expert_gate.weight.view(-1))
+            if not parallel:
+                _fine("shared expert + gate", lid)
+            return out
 
         def routed():
             # in parallel the experts get their own copy: they may write into their input while the shared branch reads x
-            y = x.clone() if if_runs_in_parallel(self._aux_stream) else x
+            y = x.clone() if parallel else x
             weights, ids = fused_topk(
                 hidden_states=y, gating_output=self.gate.forward(y),
                 topk=self.experts.top_k, renormalize=self.experts.renormalize,
             )
+            _fine("router + top-k", lid)
             return self.experts.routed_forward(y, weights, ids, reduce=False)
 
         # Join the local partials before the main-stream collective in forward().
         (shared_out, gate), routed_out = maybe_run_parallel(shared, routed, *self._aux_events, self._aux_stream)
+        _fine("routed experts (rest; all of them in the draft)", lid)
         return routed_out, shared_out, gate
 
 

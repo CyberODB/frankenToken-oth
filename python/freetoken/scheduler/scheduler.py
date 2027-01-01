@@ -9,6 +9,7 @@ import torch
 from freetoken.core import Batch, Req
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
+from freetoken.kernel import graph_stamps
 from freetoken.message import (
     AbortBackendMsg,
     BaseBackendMsg,
@@ -339,6 +340,7 @@ class Scheduler(SchedulerIOMixin):
 
         self._process_last_data(ongoing_data)
         self._flush_abort_acks()
+        graph_stamps.lap("commit + reply")
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
@@ -421,6 +423,7 @@ class Scheduler(SchedulerIOMixin):
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
         copy_done.synchronize()
+        graph_stamps.lap("wait for main tokens")
         # forward_logits checked before the GPU ran the step; a watchdog that fired during it shows only now
         if self.engine.cpu_moe_executor is not None:
             self.engine.cpu_moe_executor.raise_if_unhealthy()
@@ -1036,7 +1039,9 @@ class Scheduler(SchedulerIOMixin):
             pl.lap("allocate_paged")
         if batch.phase == "verify":
             # the drafts run on the GPU while the host builds this batch's metadata below
+            graph_stamps.lap("schedule")
             self.spec.propose_into(batch.reqs, self.token_pool)
+            graph_stamps.lap("draft chain: launch")
         if batch.is_prefill:
             self._gather_multimodal(batch)
         batch.positions = _make_positions(batch, self.device)

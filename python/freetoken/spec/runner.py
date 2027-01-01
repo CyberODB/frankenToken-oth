@@ -125,6 +125,7 @@ class SpecRunner:
         from freetoken.kernel import graph_stamps
 
         stamps = graph_stamps.get()
+        graph_stamps.lap("sampling launch")
         if stamps is not None and engine.graph_runner.can_use_cuda_graph(batch):
             stamps.attach_moe(engine.moe_offload_cache)  # 2026-11-23 (undo: runner.py.bak-20261123-stats)
             stamps.after_sample()  # one verify step = one stamp step; the draft graph lands in its own (layer 40+) slots
@@ -132,8 +133,10 @@ class SpecRunner:
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
+        graph_stamps.lap("queue main tokens copy")
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
+        graph_stamps.lap("draft extend: after launch")
         return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
 
     def release(self, req: Req) -> None:

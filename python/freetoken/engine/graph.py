@@ -214,6 +214,7 @@ class GraphRunner:
         self.rows_per_req = rows_per_req
         self.phase = phase
         self.ctx_override = ctx_override or {}
+        self._stamp_tag = "draft extend: " if self.ctx_override else ""  # only the draft's graphs override the context
         self.batch_hook = batch_hook
         self.graph_pool = pool
         self.out_dtype = out_dtype
@@ -292,10 +293,10 @@ class GraphRunner:
                 # CUDA graph capture to replay cold-cache expert copies.
                 with torch.cuda.graph(graph, pool=pool, stream=self.stream):
                     if stamps is not None:
-                        stamps.stamp("host gap")
+                        stamps.stamp(self._stamp_tag + "host gap")
                     self._store_output(bs, self.forward())
                     if stamps is not None:
-                        stamps.stamp("final norm + head")
+                        stamps.stamp(self._stamp_tag + "final norm + head")
                 if COUNT_NODES:
                     _count_graph_nodes(graph, bs)
                     graph.instantiate()
@@ -324,13 +325,17 @@ class GraphRunner:
 
     def replay(self, batch: Batch) -> Any:
         assert self.can_use_cuda_graph(batch) and self._out is not None
+        graph_stamps.lap(self._stamp_tag + "batch setup")
         self.buffer.copy_from(batch)
+        graph_stamps.lap(self._stamp_tag + "batch copy")
         padded = batch.padded_size
         g = self.graph_map[padded]
         self.attn_backend.prepare_for_replay(batch)
         if self.linear_backend is not None:
             self.linear_backend.prepare_for_replay(batch)
+        graph_stamps.lap(self._stamp_tag + "uploads")
         g.replay()
+        graph_stamps.lap(self._stamp_tag + "graph launch")
         outs = tuple(
             buf[: rows // padded * batch.size] for buf, rows in zip(self._out, self._out_rows[padded], strict=True)
         )

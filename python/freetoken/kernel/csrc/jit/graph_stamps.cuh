@@ -6,7 +6,7 @@
 //
 // state layout (int64): [0] = last stamp, [1 .. 1+n) = acc ticks, [1+n .. 1+2n) = counts.
 // slot < 0 only sets the last stamp. Deltas above max_delta (idle between requests) are dropped.
-#include <freetoken/utils.cuh>
+#include <freetoken/launch.h>
 #include <freetoken/utils.h>
 
 #include <dlpack/dlpack.h>

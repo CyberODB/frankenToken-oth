@@ -38,6 +38,8 @@ from typing import TYPE_CHECKING, Callable, List
 
 import torch
 from freetoken.core import Batch, get_global_ctx
+from freetoken.kernel.graph_stamps import fine as _fine
+from freetoken.prefill_prof import prefill_profiler
 from freetoken.utils import init_logger
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
@@ -342,6 +344,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             # cached plan would bake the warmup's addresses into the graph.
             self._plan_index_writes(md, batch)
 
+    @prefill_profiler.section("full_attn/prepare")
     def qsa_prepare(self, attn, index, layer_id: int, batch: Batch) -> tuple[torch.Tensor, torch.Tensor]:
         """Norm+rope q/k and the index rows, store K/V, refresh the index cache; return q ``[T, num_q, head_dim]`` and the raw gate ``[T, num_q * head_dim]``."""
         from freetoken.kernel.triton.qsa import qsa_prepare, qsa_store_rows
@@ -410,11 +413,12 @@ class QSASparseAttnBackend(BaseAttnBackend):
         flat = (-1, *k_cache.shape[2:])
         return k_cache.view(flat), v_cache.view(flat), self.kvcache.k_scale(layer_id), self.kvcache.v_scale(layer_id)
 
+    @prefill_profiler.section("full_attn/select")
     def qsa_select(self, layer_id: int, batch: Batch) -> torch.Tensor:
         """Return each row's selected token indices from the index cache ``qsa_prepare`` just refreshed."""
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata) and md.q_index is not None
-        return self._select(md.q_index, md, self._idx_slot[layer_id])
+        return self._select(md.q_index, md, self._idx_slot[layer_id], layer_id)
 
     def qsa_attend(
         self,
@@ -458,7 +462,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
 
         md = batch.attn_metadata
         positions = md.positions.to(torch.int32)  # bound by qsa_plan's first layer this forward
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id, positions=positions)
+        with prefill_profiler.section("full_attn/octave-store"):
+            self.kvcache.store_kv(k, v, batch.out_loc, layer_id, positions=positions)
         cache = self.kvcache.octave_cache(layer_id)
         wtab, wtags, _, stab, stags, _ = self.kvcache.octave_tables(layer_id)
         signs = octave.sign_words(self.device)
@@ -474,25 +479,27 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 assert self._octave_partials is not None
                 partials = self._octave_partials[: n * heads * splits * (dim + 2)].view(n, heads, splits, dim + 2)
             fp32 = self._scratch("octave_out", n, heads, dim, dtype=torch.float32)
-            octave.decode_sparse(
-                fp32,
-                q[start:end],
-                cache,
-                md.block_table,
-                md.token_to_req[start:end],
-                indices[start:end],
-                partials,
-                signs,
-                self.head_dim**-0.5,
-                splits,
-                fmt,
-                positions=positions[start:end],
-                wtab=wtab,
-                wtags=wtags,
-                stab=stab,
-                stags=stags,
-            )
-            out[start:end].copy_(fp32)
+            with prefill_profiler.section("full_attn/octave-attend"):
+                octave.decode_sparse(
+                    fp32,
+                    q[start:end],
+                    cache,
+                    md.block_table,
+                    md.token_to_req[start:end],
+                    indices[start:end],
+                    partials,
+                    signs,
+                    self.head_dim**-0.5,
+                    splits,
+                    fmt,
+                    positions=positions[start:end],
+                    wtab=wtab,
+                    wtags=wtags,
+                    stab=stab,
+                    stags=stags,
+                )
+            with prefill_profiler.section("full_attn/out-copy"):
+                out[start:end].copy_(fp32)
         return out
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
@@ -519,7 +526,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         if mrope:
             md.q_rope_cache, md.k_rope_cache = q_rope, k_rope
 
-    def _select(self, q_index: torch.Tensor, md: QSASparseMetadata, slot: int) -> torch.Tensor:
+    def _select(self, q_index: torch.Tensor, md: QSASparseMetadata, slot: int, layer_id: int = -1) -> torch.Tensor:
         """Score complete visible blocks, take the top-k, expand them to token indices."""
         from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
 
@@ -536,33 +543,37 @@ class QSASparseAttnBackend(BaseAttnBackend):
             chunk = slice(start, end)
             logits = self._scratch("logits", end - start, columns, dtype=torch.float32)
             visible = self._scratch("visible", end - start, dtype=torch.int32)
-            qsa_mqa_paged(
-                q_index[chunk],
-                cmp_pages,
-                md.block_table,
-                md.token_to_req[chunk],
-                positions[chunk],
-                md.seq_lens,
-                self.ratio,
-                logits,
-                visible,
-                rows_per_request=group,
-                min_scored=self.block_topk if select is not None else 0,
-            )
-            if select is not None:
-                select(
-                    logits,
+            with prefill_profiler.section("full_attn/score"):
+                qsa_mqa_paged(
+                    q_index[chunk],
+                    cmp_pages,
                     md.block_table,
                     md.token_to_req[chunk],
                     positions[chunk],
                     md.seq_lens,
-                    cmp_pages.shape[0],
-                    self.cmp_page_size,
                     self.ratio,
-                    self.token_topk,
-                    indices[chunk],
-                    self.select_scratch_rows(end - start, columns, rows_per_chunk),
+                    logits,
+                    visible,
+                    rows_per_request=group,
+                    min_scored=self.block_topk if select is not None else 0,
                 )
+            _fine("QSA score", layer_id)
+            if select is not None:
+                with prefill_profiler.section("full_attn/top-k"):
+                    select(
+                        logits,
+                        md.block_table,
+                        md.token_to_req[chunk],
+                        positions[chunk],
+                        md.seq_lens,
+                        cmp_pages.shape[0],
+                        self.cmp_page_size,
+                        self.ratio,
+                        self.token_topk,
+                        indices[chunk],
+                        self.select_scratch_rows(end - start, columns, rows_per_chunk),
+                    )
+                _fine("QSA top-k", layer_id)
             else:
                 blocks = self._scratch("blocks", end - start, self.block_topk, dtype=torch.int32)
                 self._top_blocks(logits, visible, blocks)

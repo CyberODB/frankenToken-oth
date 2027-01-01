@@ -9,6 +9,7 @@ import torch
 from freetoken.attention.qsa_sparse import QSASparseAttnBackend, QSASparseMetadata
 from freetoken.attention.triton import TritonAttentionBackend, TritonMetadata
 from freetoken.core import Batch
+from freetoken.kernel.graph_stamps import stamp as _gstamp
 from freetoken.kernel.triton.attention import gather_kv_indices
 
 if TYPE_CHECKING:
@@ -133,6 +134,7 @@ class ChainGraphs:
         p = self.p
         page_table = p.ctx.page_table
         rows, entry, delta = self.inputs[:, :bs]
+        _gstamp("draft chain: host gap")
         for step in range(len(batches)):
             # step s drafts position c+s over keys [0, c+s]
             pos = entry + step
@@ -147,6 +149,7 @@ class ChainGraphs:
             hidden = p._forward(batch, p.chain_backend, p.draft.embed_tokens.forward(token), hidden)
             token = p._draft_token(hidden)
             self.drafts[:bs, step + 1] = token
+            _gstamp("draft chain: head")
 
     def replay(self, reqs: List[Req], cs: List[int]) -> torch.Tensor | None:
         """The drafts [bs, k], or None when no captured batch size fits."""

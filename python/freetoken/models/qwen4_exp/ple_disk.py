@@ -19,6 +19,7 @@ import torch
 from freetoken.mm import MM_PAD_SHIFT_VALUE, MM_VIDEO_PAD_SHIFT_VALUE, restore_placeholder
 
 from freetoken.core import Batch
+from freetoken.kernel import graph_stamps
 from freetoken.kernel.pinned import alloc_pinned_tensor
 from freetoken.utils import init_logger
 
@@ -467,10 +468,16 @@ class DiskRowTable:
 
                 return _complete
             # launch-gating: this D2H is the step's readback and orders the fill after sampling
+            stamps = graph_stamps.get() if use_graph else None
+            if stamps is not None:
+                stamps.mark("before token read")
+            graph_stamps.lap("until token read")
             tokens = batch.input_ids.to("cpu").to(torch.int64).tolist()
+            graph_stamps.lap("wait for draft tokens")
             runs = [torch.tensor([*history, *tokens[i * rows : (i + 1) * rows]], dtype=torch.int64)
                     for i, history in enumerate(histories)]
             self.fill(runs, graph=use_graph)
+            graph_stamps.lap("table lookup")
             return None
         runs = [
             torch.cat((
