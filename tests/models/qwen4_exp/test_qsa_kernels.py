@@ -294,9 +294,15 @@ def index_codes_reference(x, fp8):
 
 
 def assert_within_one_step(got, want):
-    """Equal up to one rounding step of the stored type (bf16 or e4m3 codes)."""
-    bits = torch.int16 if got.dtype == torch.bfloat16 else torch.uint8
-    diff = (got.contiguous().view(bits).int() - want.contiguous().view(bits).int()).abs()
+    """Equal up to one rounding step of the stored type (bf16 or e4m3 codes).
+
+    e4m3 codes are compared as signed steps, so -0 (0x80) equals +0 (0x00): the ROCm encoder
+    stores tiny negatives as +0 where torch stores -0."""
+    if got.dtype == torch.bfloat16:
+        got, want = (t.contiguous().view(torch.int16).int() for t in (got, want))
+    else:
+        got, want = (torch.where(t >= 0x80, 0x80 - t.int(), t.int()) for t in (got, want))
+    diff = (got - want).abs()
     assert not (diff > 1).any(), f"{int((diff > 1).sum())} values off by more than one step"
 
 
