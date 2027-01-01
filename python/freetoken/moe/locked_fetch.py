@@ -170,6 +170,10 @@ def _copy_cpus(executor, count: int) -> list[int]:
     busy = set(executor.core_ids) | {getattr(executor, "_coord_core", -1)}
     cpus = [c for c in dict.fromkeys(_smt_siblings(executor.core_ids)) if c not in busy]
     cpus = cpus or [c for c in physical_core_cpus() if c not in busy]
+    # Windows (2026-12-25, local patch): no /sys, so with every core busy the list is empty and one thread copies. Threads are
+    # not pinned here, so only the length counts; -1 = any CPU. Unset stays at one thread until more is measured faster.
+    if not cpus and os.name == "nt" and os.environ.get("FREETOKEN_LOCKED_FETCH_THREADS"):
+        return [-1] * count
     return cpus[:count]
 
 
@@ -205,6 +209,13 @@ class LockedLayerFetch:
             assert staging[role].numel() >= need[b], (role, staging[role].numel(), need[b])
         self.staging = [staging[role] for role in roles]
         self.staging_ptrs = torch.tensor([device_ptr(t) for t in self.staging], dtype=torch.int64, device=cache.device)
+        # Windows (2026-12-25, local patch, off by default): idle copy and expert threads nap for 20-2000 us, which Windows rounds
+        # up to about 15.5 ms; a 1 ms timer for this process makes that about 1.5 ms
+        if os.name == "nt" and os.environ.get("FREETOKEN_WIN_TIMER_1MS") == "1":
+            import ctypes
+
+            rc = ctypes.WinDLL("winmm").timeBeginPeriod(1)
+            logger.info_rank0(f"Windows timer set to 1 ms for this process (returned {rc})")
         cpus = _copy_cpus(executor, _copy_threads())
         # the executor's doorbell decision (FREETOKEN_CPU_MOE_FLAG_SYNC and the memop probe); without memops the gather spins on the GPU
         memops = bool(getattr(executor, "_flag_sync", False)) and not getattr(executor, "_kernel_wait", False)
@@ -214,7 +225,7 @@ class LockedLayerFetch:
             executor.watch_locked_fetch(self)
         logger.info_rank0(
             f"locked layers {layers}: GPU slots + fetch up to {max_fetch} misses per step through "
-            f"{sum(t.numel() for t in self.staging) / 2**20:.1f} MiB of pinned staging, {max(1, len(cpus))} copy thread(s) on cpus {cpus or 'any'}"
+            f"{sum(t.numel() for t in self.staging) / 2**20:.1f} MiB of pinned staging, {max(1, len(cpus))} copy thread(s) on cpus {[c for c in cpus if c >= 0] or 'any'}"
             + ("" if memops else ", the GPU spin-waits on them (no stream memops)")
         )
 
