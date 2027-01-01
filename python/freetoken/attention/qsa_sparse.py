@@ -250,7 +250,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         is_decode = getattr(batch, "phase", None) == "decode"
         qo_indptr = torch.tensor([0] + seqlens_q, **_CPU_PINNED).cumsum_(0).to(torch.int32)
         kv_len = torch.tensor(seqlens_k, **_CPU_PINNED)
-        last = (qo_indptr[1:].to(torch.int32) - 1).to(self.device, non_blocking=True)
+        # pinned: from plain memory the copy may wait for everything queued on the stream, here the whole verify pass
+        last = (qo_indptr[1:].to(torch.int32) - 1).pin_memory().to(self.device, non_blocking=True)
         md = QSASparseMetadata(
             is_decode=is_decode,
             last_indices=last,
