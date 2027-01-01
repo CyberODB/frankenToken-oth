@@ -6,8 +6,8 @@ keys in fp32, ``(1 + w)`` rmsnorm it, rope it at the group's FIRST position, sco
 ``sum_h relu(<q_h, k_bar_b>) / sqrt(index_head_dim)`` over complete blocks, keep the top
 ``budget // ratio``, expand, then attend to that set only.
 
-Two claims: the selected sets agree (ties near the top-k boundary may differ, so the bar is a
-Jaccard floor) and, GIVEN the backend's own selection, the attention output matches. Set
+Two claims: the selected sets agree (rounding can swap blocks near the top-k boundary, so the
+bar is a Jaccard floor) and, GIVEN the backend's own selection, the attention output matches. Set
 ``FREETOKEN_QWEN4_HF_PYTHON`` to an interpreter whose transformers ships ``qwen4_exp`` to run
 the same comparison against the real HF module in a subprocess.
 """
@@ -77,7 +77,9 @@ def _hf_selection(scores, positions, ratio, budget):
         visible = (position + 1) // ratio
         chosen = torch.empty(0, dtype=torch.int64, device=scores.device)
         if visible:
-            top = scores[row, :visible].topk(min(budget // ratio, visible)).indices
+            # Equal scores (many are exactly 0) go to the lower block, as in the kernel; topk promises no order.
+            order = scores[row, :visible].sort(descending=True, stable=True).indices
+            top = order[: min(budget // ratio, visible)]
             chosen = (top.unsqueeze(-1) * ratio + offsets).flatten()
         tail = torch.arange(visible * ratio, position + 1, device=scores.device)
         selected.append(torch.cat([chosen, tail]).sort().values)
